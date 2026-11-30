@@ -99,13 +99,18 @@
             merged with reduced padding.
           </p>
           <div id="sites-list" style="display:flex;flex-direction:column;gap:0.4rem;"></div>
-          <div class="mt1 flex" style="gap:0.5rem;">
-            <button class="btn btn-primary" id="prep-all-sites-btn" type="button">
-              Prep All Selected Sites
-            </button>
-            <button class="btn btn-ghost" id="prep-single-btn" type="button">
-              Prep as Single Combined Box
-            </button>
+          <div class="mt1" style="display:flex;flex-direction:column;gap:0.3rem;">
+            <label style="display:inline;margin:0;cursor:pointer;">
+              <input type="radio" name="site-disposition" value="separate" checked>
+              One receptor per selected site
+            </label>
+            <label style="display:inline;margin:0;cursor:pointer;">
+              <input type="radio" name="site-disposition" value="combined">
+              One combined box spanning the selected sites
+            </label>
+          </div>
+          <div class="muted" style="margin-top:0.5rem;font-size:0.78rem;">
+            Submit with <strong>Upload &amp; Prep</strong> at the bottom of the form.
           </div>
           <div id="sites-status" style="margin-top:0.5rem;font-size:0.82rem;"></div>
         </div>
@@ -288,66 +293,223 @@ document.querySelectorAll('input[name=box-mode]').forEach(r => {
   });
 });
 
-btn.addEventListener('click', async () => {
-  if (!fileInput.files.length) { toast('Select a PDB file first', false); return; }
+// ══════════════════════════════════════════════════════════════════════════
+// Prep submission
+// ══════════════════════════════════════════════════════════════════════════
+// The three prep strategies — a plain box from the selected mode, one receptor
+// per detected site, and one combined box across detected sites — differ only
+// in the box they send. Upload, metadata collection and the POST are shared, so
+// a new form field is added in one place, and the PDB is uploaded at most once
+// per selected file. Previously each path uploaded independently, so detecting
+// sites and then submitting put two copies of the same PDB in the inbox, and
+// three separate buttons each submitted a different job with no indication of
+// which one the form's settings applied to.
 
-  const mode    = document.querySelector('input[name=box-mode]:checked').value;
-  const padding = parseFloat(document.getElementById('padding').value) || 10.0;
-  const rmsd    = parseFloat(document.getElementById('rmsd-thresh').value) || 0.5;
-  const cavity  = document.getElementById('cavity-box').checked;
-  let boxParams = { mode, padding, rmsd_threshold: rmsd, cavity };
+let detectedSites    = [];
+let uploadedFilename = null;
+
+/*
+ * Collect the receptor metadata fields shared by every prep strategy.
+ * Input:  none (reads the form)
+ * Output: object of metadata fields as the /receptors/prep API expects them
+ */
+function collectMeta() {
+  return {
+    receptor_name:   document.getElementById('receptor-name').value.trim(),
+    variant:         document.getElementById('receptor-variant').value.trim(),
+    gene_id:         document.getElementById('gene-id').value.trim(),
+    gene_db:         document.getElementById('gene-db').value,
+    notes:           document.getElementById('receptor-notes').value.trim(),
+    remove_resnames: document.getElementById('remove-resnames').value.trim(),
+    keep_water:      document.getElementById('keep-water').checked,
+  };
+}
+
+/*
+ * Box settings common to every strategy: padding, dedup threshold, cavity flag.
+ * Input:  none (reads the form)
+ * Output: object merged into whichever box a strategy builds
+ */
+function boxCommon() {
+  return {
+    padding:        parseFloat(document.getElementById('padding').value) || 10.0,
+    rmsd_threshold: parseFloat(document.getElementById('rmsd-thresh').value) || 0.5,
+    cavity:         document.getElementById('cavity-box').checked,
+  };
+}
+
+/*
+ * Upload the selected PDB to the inbox, at most once per selected file.
+ * Input:  statusEl - element to write progress into, or null
+ * Output: the server-side filename, or null if nothing could be uploaded
+ * Behaviour: returns the cached filename when the current file has already been
+ *            uploaded; the cache is cleared when a new file is selected.
+ */
+async function ensureUploaded(statusEl) {
+  if (uploadedFilename) return uploadedFilename;
+  if (!fileInput.files.length) {
+    toast('Select a PDB file first', false);
+    if (statusEl) statusEl.textContent = 'No file selected';
+    return null;
+  }
+  if (statusEl) statusEl.textContent = 'Uploading…';
+  const fd = new FormData();
+  fd.append('pdb', fileInput.files[0]);
+  fd.append('receptor_name', document.getElementById('receptor-name').value.trim());
+  try {
+    const r = await fetch('/receptors/upload', { method:'POST', body: fd });
+    const d = await r.json();
+    if (!d.filename) {
+      toast(d.error || 'Upload failed', false);
+      if (statusEl) statusEl.textContent = 'Upload failed';
+      return null;
+    }
+    uploadedFilename = d.filename;
+    return uploadedFilename;
+  } catch(e) {
+    toast('Upload error', false);
+    if (statusEl) statusEl.textContent = 'Upload error';
+    return null;
+  }
+}
+
+/*
+ * POST one prep job.
+ * Input:  box       - the box object for this job
+ *         overrides - fields replacing those from collectMeta (e.g. a per-site
+ *                     receptor_name)
+ * Output: the parsed JSON response ({job_id} on success, {error} otherwise)
+ */
+async function submitPrep(box, overrides) {
+  const r = await fetch('/receptors/prep', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({
+      pdb_filename: uploadedFilename,
+      box,
+      ...collectMeta(),
+      ...(overrides || {}),
+    })
+  });
+  return r.json();
+}
+
+/*
+ * Build the box for the currently selected box mode (coords/residues/ligand).
+ * Input:  none (reads the form)
+ * Output: the box object, or null when a required field is missing — in which
+ *         case the user has already been told why
+ */
+function buildModeBox() {
+  const mode = document.querySelector('input[name=box-mode]:checked').value;
+  const box  = { mode, ...boxCommon() };
 
   if (mode === 'coords') {
     const cx = parseFloat(document.getElementById('cx').value);
     const cy = parseFloat(document.getElementById('cy').value);
     const cz = parseFloat(document.getElementById('cz').value);
     if (isNaN(cx) || isNaN(cy) || isNaN(cz)) {
-      toast('Enter X, Y, Z coordinates', false); return;
+      toast('Enter X, Y, Z coordinates', false); return null;
     }
-    boxParams = { ...boxParams, cx, cy, cz };
-  } else if (mode === 'residues') {
-    const mask = document.getElementById('residue-mask').value.trim();
-    if (!mask) { toast('Enter a residue selection', false); return; }
-    boxParams = { ...boxParams, residue_mask: mask };
-  } else {
-    boxParams = { ...boxParams,
-      hetatm_resname: document.getElementById('hetatm-resname').value.trim() };
+    return { ...box, cx, cy, cz };
   }
+  if (mode === 'residues') {
+    const mask = document.getElementById('residue-mask').value.trim();
+    if (!mask) { toast('Enter a residue selection', false); return null; }
+    return { ...box, residue_mask: mask };
+  }
+  return { ...box,
+           hetatm_resname: document.getElementById('hetatm-resname').value.trim() };
+}
 
+/*
+ * The detected sites whose checkbox is ticked.
+ * Input:  none (reads the rendered site list)
+ * Output: array of site objects, in detection order
+ */
+function selectedSites() {
+  return detectedSites.filter((_, i) =>
+    document.getElementById(`site-${i}`)?.checked);
+}
+
+/*
+ * Whether the detected-sites panel is driving submission.
+ * Input:  none
+ * Output: true when sites have been detected and the panel is visible
+ */
+function sitesActive() {
+  const panel = document.getElementById('detected-sites');
+  return !!panel && panel.style.display !== 'none' && detectedSites.length > 0;
+}
+
+/*
+ * The chosen disposition for detected sites.
+ * Input:  none
+ * Output: 'separate' (one receptor per site) or 'combined' (one union box)
+ */
+function siteDisposition() {
+  const r = document.querySelector('input[name=site-disposition]:checked');
+  return r ? r.value : 'separate';
+}
+
+/*
+ * Union box spanning several detected sites.
+ * Input:  sites - site objects whose .box carries centre and size
+ * Output: {cx,cy,cz,sx,sy,sz} enclosing them all, padded; padding is halved
+ *         when more than one site is merged, matching per-site merge behaviour
+ */
+function unionBox(sites) {
+  const boxes   = sites.map(s => s.box);
+  const padding = parseFloat(document.getElementById('padding').value) || 10.0;
+  const pad     = sites.length > 1 ? padding * 0.5 : padding;
+  const minX = Math.min(...boxes.map(b => b.cx - b.sx/2));
+  const maxX = Math.max(...boxes.map(b => b.cx + b.sx/2));
+  const minY = Math.min(...boxes.map(b => b.cy - b.sy/2));
+  const maxY = Math.max(...boxes.map(b => b.cy + b.sy/2));
+  const minZ = Math.min(...boxes.map(b => b.cz - b.sz/2));
+  const maxZ = Math.max(...boxes.map(b => b.cz + b.sz/2));
+  return {
+    cx: (minX+maxX)/2, cy: (minY+maxY)/2, cz: (minZ+maxZ)/2,
+    sx: maxX-minX + 2*pad, sy: maxY-minY + 2*pad, sz: maxZ-minZ + 2*pad,
+    pad,
+  };
+}
+
+/*
+ * Keep the single submit button's label describing what it will actually do.
+ * Input:  none
+ * Output: none; rewrites the button text
+ */
+function refreshSubmitLabel() {
+  if (!sitesActive()) { btn.textContent = 'Upload & Prep'; return; }
+  const n = selectedSites().length;
+  btn.textContent = siteDisposition() === 'combined'
+    ? `Prep Combined Box (${n} site${n === 1 ? '' : 's'})`
+    : `Prep ${n} Selected Site${n === 1 ? '' : 's'}`;
+}
+
+// ── The one submit control ──────────────────────────────────────────────────
+btn.addEventListener('click', async () => {
   btn.disabled = true;
-  stat.textContent = 'Uploading…';
-
-  // Step 1: upload PDB to inbox
-  const fd = new FormData();
-  fd.append('pdb', fileInput.files[0]);
-  fd.append('receptor_name', document.getElementById('receptor-name').value.trim());
-  let pdb_filename;
   try {
-    const r = await fetch('/receptors/upload', { method:'POST', body: fd });
-    const d = await r.json();
-    if (!d.filename) { toast(d.error || 'Upload failed', false); btn.disabled=false; return; }
-    pdb_filename = d.filename;
-    stat.textContent = 'Submitting prep job…';
-  } catch(e) { toast('Upload error', false); btn.disabled=false; return; }
+    if (sitesActive()) {
+      await submitDetectedSites();
+    } else {
+      await submitModeBox();
+    }
+  } finally {
+    btn.disabled = false;
+    refreshSubmitLabel();
+  }
+});
 
-  // Step 2: submit prep job
+async function submitModeBox() {
+  const box = buildModeBox();
+  if (!box) return;                       // validation already reported
+  if (!await ensureUploaded(stat)) return;
+
+  stat.textContent = 'Submitting prep job…';
   try {
-    const receptor_name = document.getElementById('receptor-name').value.trim();
-    const r = await fetch('/receptors/prep', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({
-        pdb_filename,
-        box:             boxParams,
-        receptor_name,
-        variant:         document.getElementById('receptor-variant').value.trim(),
-        gene_id:         document.getElementById('gene-id').value.trim(),
-        gene_db:         document.getElementById('gene-db').value,
-        notes:           document.getElementById('receptor-notes').value.trim(),
-        remove_resnames: document.getElementById('remove-resnames').value.trim(),
-        keep_water:      document.getElementById('keep-water').checked,
-      })
-    });
-    const d = await r.json();
+    const d = await submitPrep(box);
     if (d.job_id) {
       toast('Prep job submitted: ' + d.job_id);
       stat.textContent = 'Job: ' + d.job_id;
@@ -357,35 +519,68 @@ btn.addEventListener('click', async () => {
       stat.textContent = 'Failed';
     }
   } catch(e) { toast('Error submitting job', false); }
-  btn.disabled = false;
-});
+}
+
+async function submitDetectedSites() {
+  const selected  = selectedSites();
+  const statusDiv = document.getElementById('sites-status');
+  if (!selected.length) {
+    statusDiv.textContent = 'Select at least one site';
+    return;
+  }
+  if (!await ensureUploaded(statusDiv)) return;
+
+  const baseName = document.getElementById('receptor-name').value.trim();
+
+  if (siteDisposition() === 'combined') {
+    const u = unionBox(selected);
+    statusDiv.textContent = 'Submitting combined-box prep job…';
+    try {
+      const d = await submitPrep({
+        mode: 'coords',
+        cx: u.cx, cy: u.cy, cz: u.cz,
+        size_x: u.sx, size_y: u.sy, size_z: u.sz,
+        ...boxCommon(),
+        padding: u.pad,
+      }, { receptor_name: baseName || 'combined' });
+      statusDiv.textContent = d.job_id
+        ? 'Combined box job submitted: ' + d.job_id
+        : 'Failed: ' + (d.error || 'unknown');
+      if (d.job_id) setTimeout(() => location.reload(), 2000);
+    } catch(e) { statusDiv.textContent = 'Error: ' + e; }
+    return;
+  }
+
+  statusDiv.textContent = `Submitting ${selected.length} prep job(s)…`;
+  let submitted = 0, failed = 0;
+  for (const site of selected) {
+    const b = site.box;
+    try {
+      const d = await submitPrep({
+        mode: 'coords',
+        cx: b.cx, cy: b.cy, cz: b.cz,
+        size_x: b.sx, size_y: b.sy, size_z: b.sz,
+        ...boxCommon(),
+        // the detected site centre becomes the cavity seed when cavity is on
+        padding: b.reduced_padding ?? 10.0,
+      }, { receptor_name: baseName ? `${baseName}_${site.label}` : site.label });
+      if (d.job_id) { submitted++; }
+      else { failed++; console.error(site.label, d.error); }
+    } catch(e) { failed++; }
+  }
+  statusDiv.textContent =
+    `Submitted ${submitted} job(s)` + (failed ? `, ${failed} failed` : '');
+  if (submitted > 0) setTimeout(() => location.reload(), 2000);
+}
 
 // ── Active site detection ──────────────────────────────────────────────────
-let detectedSites = [];
-let uploadedFilename = null;
-
 document.getElementById('detect-sites-btn').addEventListener('click', async () => {
   const resnames = document.getElementById('hetatm-resname').value.trim();
   const padding  = parseFloat(document.getElementById('padding').value) || 10.0;
   const status   = document.getElementById('detect-sites-status');
 
   if (!resnames) { status.textContent = 'Enter residue name(s) first'; return; }
-
-  // Must have uploaded a file first
-  if (!uploadedFilename && fileInput.files.length) {
-    status.textContent = 'Uploading PDB first…';
-    const fd = new FormData();
-    fd.append('pdb', fileInput.files[0]);
-    fd.append('receptor_name', document.getElementById('receptor-name').value.trim());
-    try {
-      const r = await fetch('/receptors/upload', { method:'POST', body: fd });
-      const d = await r.json();
-      if (!d.filename) { status.textContent = 'Upload failed: ' + (d.error||''); return; }
-      uploadedFilename = d.filename;
-    } catch(e) { status.textContent = 'Upload error'; return; }
-  } else if (!uploadedFilename) {
-    status.textContent = 'Select and upload a PDB file first'; return;
-  }
+  if (!await ensureUploaded(status)) return;
 
   status.textContent = 'Detecting…';
   try {
@@ -399,11 +594,13 @@ document.getElementById('detect-sites-btn').addEventListener('click', async () =
     if (!detectedSites.length) {
       status.textContent = d.message || 'No active sites found';
       document.getElementById('detected-sites').style.display = 'none';
+      refreshSubmitLabel();
       return;
     }
     renderSites(detectedSites);
     status.textContent = `Found ${detectedSites.length} active site(s)`;
     document.getElementById('detected-sites').style.display = '';
+    refreshSubmitLabel();
   } catch(e) { status.textContent = 'Detection failed'; }
 });
 
@@ -429,124 +626,26 @@ function renderSites(sites) {
       </label>`;
     container.appendChild(div);
   });
+  container.addEventListener('change', refreshSubmitLabel);
 }
 
-// Prep all selected detected sites as separate receptors
-document.getElementById('prep-all-sites-btn').addEventListener('click', async () => {
-  const selected = detectedSites.filter((_, i) =>
-    document.getElementById(`site-${i}`)?.checked);
-  if (!selected.length) { return; }
-
-  const statusDiv = document.getElementById('sites-status');
-  const baseName  = document.getElementById('receptor-name').value.trim();
-  const variant   = document.getElementById('receptor-variant').value.trim();
-  const gene_id   = document.getElementById('gene-id').value.trim();
-  const gene_db   = document.getElementById('gene-db').value;
-  const notes     = document.getElementById('receptor-notes').value.trim();
-  const remove_resnames = document.getElementById('remove-resnames').value.trim();
-  const keep_water      = document.getElementById('keep-water').checked;
-  const rmsd     = parseFloat(document.getElementById('rmsd-thresh').value) || 0.5;
-
-  statusDiv.textContent = `Submitting ${selected.length} prep job(s)…`;
-  let submitted = 0, failed = 0;
-
-  for (const site of selected) {
-    const box = site.box;
-    const siteName = baseName
-      ? `${baseName}_${site.label}`
-      : site.label;
-    try {
-      const r = await fetch('/receptors/prep', {
-        method: 'POST', headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({
-          pdb_filename:    uploadedFilename,
-          receptor_name:   siteName,
-          box: {
-            mode:           'coords',
-            cx:             box.cx, cy: box.cy, cz: box.cz,
-            size_x:         box.sx, size_y: box.sy, size_z: box.sz,
-            padding:        box.reduced_padding ?? 10.0,
-            rmsd_threshold: rmsd,
-            // honour the cavity checkbox: the detected site centre becomes the
-            // seed and the box is measured around it
-            cavity:         document.getElementById('cavity-box').checked,
-          },
-          variant, gene_id, gene_db, notes,
-          remove_resnames, keep_water,
-        })
-      });
-      const d = await r.json();
-      if (d.job_id) { submitted++; }
-      else { failed++; console.error(site.label, d.error); }
-    } catch(e) { failed++; }
-  }
-
-  statusDiv.textContent =
-    `Submitted ${submitted} job(s)` + (failed ? `, ${failed} failed` : '');
-  if (submitted > 0) setTimeout(() => location.reload(), 2000);
+document.querySelectorAll('input[name=site-disposition]').forEach(r => {
+  r.addEventListener('change', refreshSubmitLabel);
 });
 
-// Prep as single combined box (uses overall bounding box of all selected sites)
-document.getElementById('prep-single-btn').addEventListener('click', async () => {
-  const selected = detectedSites.filter((_, i) =>
-    document.getElementById(`site-${i}`)?.checked);
-  if (!selected.length) { return; }
-
-  const statusDiv = document.getElementById('sites-status');
-  const baseName  = document.getElementById('receptor-name').value.trim();
-
-  // Compute union box
-  const allBoxes = selected.map(s => s.box);
-  const padding  = parseFloat(document.getElementById('padding').value) || 10.0;
-  const minX = Math.min(...allBoxes.map(b => b.cx - b.sx/2));
-  const maxX = Math.max(...allBoxes.map(b => b.cx + b.sx/2));
-  const minY = Math.min(...allBoxes.map(b => b.cy - b.sy/2));
-  const maxY = Math.max(...allBoxes.map(b => b.cy + b.sy/2));
-  const minZ = Math.min(...allBoxes.map(b => b.cz - b.sz/2));
-  const maxZ = Math.max(...allBoxes.map(b => b.cz + b.sz/2));
-  const reducedPad = selected.length > 1 ? padding * 0.5 : padding;
-  const combinedBox = {
-    cx: (minX+maxX)/2, cy: (minY+maxY)/2, cz: (minZ+maxZ)/2,
-    sx: maxX-minX + 2*reducedPad,
-    sy: maxY-minY + 2*reducedPad,
-    sz: maxZ-minZ + 2*reducedPad,
-  };
-
-  const rmsd = parseFloat(document.getElementById('rmsd-thresh').value) || 0.5;
-  try {
-    const r = await fetch('/receptors/prep', {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({
-        pdb_filename:  uploadedFilename,
-        receptor_name: baseName || 'combined',
-        box: {
-          mode: 'coords',
-          cx: combinedBox.cx, cy: combinedBox.cy, cz: combinedBox.cz,
-          size_x: combinedBox.sx, size_y: combinedBox.sy, size_z: combinedBox.sz,
-          padding: reducedPad, rmsd_threshold: rmsd,
-          cavity: document.getElementById('cavity-box').checked,
-        },
-        variant:      document.getElementById('receptor-variant').value.trim(),
-        gene_id:      document.getElementById('gene-id').value.trim(),
-        gene_db:      document.getElementById('gene-db').value,
-        notes:        document.getElementById('receptor-notes').value.trim(),
-        remove_resnames: document.getElementById('remove-resnames').value.trim(),
-        keep_water:   document.getElementById('keep-water').checked,
-      })
-    });
-    const d = await r.json();
-    if (d.job_id) {
-      statusDiv.textContent = 'Combined box job submitted: ' + d.job_id;
-      setTimeout(() => location.reload(), 2000);
-    } else {
-      statusDiv.textContent = 'Failed: ' + (d.error || 'unknown');
-    }
-  } catch(e) { statusDiv.textContent = 'Error: ' + e; }
-});
-
-// Track when file is uploaded (to enable detect button)
+// A new file invalidates the cached upload and any sites detected from the old
+// one; without clearing the panel the submit button would still be offering to
+// prep sites belonging to a PDB that is no longer selected.
 fileInput.addEventListener('change', () => {
-  uploadedFilename = null; // reset on new file selection
+  uploadedFilename = null;
+  detectedSites    = [];
+  const panel = document.getElementById('detected-sites');
+  if (panel) panel.style.display = 'none';
+  document.getElementById('detect-sites-status').textContent = '';
+  document.getElementById('sites-status').textContent = '';
+  refreshSubmitLabel();
 });
+
+refreshSubmitLabel();
 </script>
 {% endblock %}

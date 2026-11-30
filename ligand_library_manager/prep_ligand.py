@@ -819,12 +819,17 @@ def process_ligand(pdb_path: Path, library_dir: Path,
         if not ok:
             raise ValueError("PDBQT generation failed")
 
-        # Build and save hydrogen template for post-docking reconstruction
+        # Build and save hydrogen template for post-docking reconstruction.
+        # Non-fatal, but never silent: with no template every complex built from
+        # this ligand loses its hydrogens, and a bare `pass` hid that for a
+        # whole library at a time.
         try:
             from reconstruct_hydrogens import save_ligand_h_template
             save_ligand_h_template(pdb_path, comp_dir / "hydrogen_template.json")
-        except Exception:
-            pass  # Non-fatal — complex will just have no ligand H reconstruction
+        except Exception as e:
+            print(f"  [WARN] {name}: hydrogen template not written ({e}) — "
+                  f"complexes from this ligand will have no ligand hydrogens",
+                  flush=True)
 
         # Conformer generation
         n_target = (n_confs_override if n_confs_override is not None

@@ -46,7 +46,7 @@ JOBS_DIR="$DATA_DIR/jobs"
 LIGAND_IMAGE="markahix/ligand-library-manager:0.6"
 RECEPTOR_IMAGE="markahix/receptor-library-manager:0.4"
 DOCKING_IMAGE="markahix/docking-engine:0.6"
-WEBUI_IMAGE="markahix/autodock-webui:0.5"
+WEBUI_IMAGE="markahix/autodock-webui:0.6"
 
 USER_ARG="--user $(id -u):$(id -g)"
 
