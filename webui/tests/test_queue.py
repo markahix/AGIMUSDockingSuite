@@ -6,7 +6,7 @@ Run: python3 -I test_queue.py
 import json
 import sys
 import tempfile
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -29,7 +29,9 @@ tmp = Path(tempfile.mkdtemp()) / "jobs"
 for s in ("pending", "running", "completed", "failed"):
     (tmp / s).mkdir(parents=True)
 
-now = datetime.now()
+# Timestamps are written aware-UTC (…+00:00), matching what the runner and
+# job_writer now emit. A non-UTC test host must not change the computed elapsed.
+now = datetime.now(timezone.utc)
 
 
 def write(state, job):
@@ -42,10 +44,14 @@ write("completed", {"job_id": "dock_done", "type": "dock",
                     "started_at": iso(now - timedelta(minutes=20)),
                     "completed_at": iso(now - timedelta(minutes=10)),
                     "host": "Agimus", "result": "completed"})
-# a running dock job started 5 min ago on Adenosine
+# a running dock job started 5 min ago on Adenosine. started_at is written in a
+# non-UTC offset (-05:00) — the same wall-clock shape a host runner in US/Eastern
+# produces — to guard the host/container timezone mismatch: elapsed must come out
+# ~5 min regardless of the stored offset, not inflated by it.
+est = timezone(timedelta(hours=-5))
 write("running", {"job_id": "dock_live", "type": "dock",
                   "submitted_at": iso(now - timedelta(minutes=8)),
-                  "started_at": iso(now - timedelta(minutes=5)),
+                  "started_at": (now - timedelta(minutes=5)).astimezone(est).isoformat(),
                   "host": "Adenosine"})
 # a pending dock job
 write("pending", {"job_id": "dock_wait", "type": "dock",

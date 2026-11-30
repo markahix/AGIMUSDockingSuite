@@ -53,9 +53,9 @@ for _d in "$DATA_DIR/library" "$DATA_DIR/receptors" "$JOBS_DIR"; do
     fi
 done
 
-LIGAND_IMAGE="markahix/ligand-library-manager:0.4"
+LIGAND_IMAGE="markahix/ligand-library-manager:0.6"
 RECEPTOR_IMAGE="markahix/receptor-library-manager:0.4"
-DOCKING_IMAGE="markahix/docking-engine:0.4"
+DOCKING_IMAGE="markahix/docking-engine:0.6"
 
 USER_ARG="--user $(id -u):$(id -g)"
 
@@ -226,10 +226,10 @@ while true; do
         # run on either host sharing the queue).
         python3 - "$running_file" "$(hostname)" << 'PYEOF'
 import json, sys
-from datetime import datetime
+from datetime import datetime, timezone
 d = json.load(open(sys.argv[1]))
 d["host"]       = sys.argv[2]
-d["started_at"] = datetime.now().isoformat()
+d["started_at"] = datetime.now(timezone.utc).isoformat()
 open(sys.argv[1], "w").write(json.dumps(d, indent=2))
 PYEOF
 
@@ -253,9 +253,9 @@ PYEOF
         # Write completion timestamp
         python3 - "$running_file" "$result" << 'PYEOF'
 import json, sys
-from datetime import datetime
+from datetime import datetime, timezone
 d = json.load(open(sys.argv[1]))
-d["completed_at"] = datetime.now().isoformat()
+d["completed_at"] = datetime.now(timezone.utc).isoformat()
 d["result"]       = sys.argv[2]
 open(sys.argv[1], "w").write(json.dumps(d, indent=2))
 PYEOF

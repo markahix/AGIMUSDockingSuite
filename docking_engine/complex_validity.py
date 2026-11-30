@@ -125,9 +125,11 @@ def read_complex(path: Path, ligand_resname: str = "LIG"):
             ligand_resname  - residue name that marks ligand atoms
     Output: (receptor, ligand) where each is a list of dicts with keys
             xyz (np.array(3)), ad4 (type), elem, name, resname, resid, is_h
-    Behaviour: HETATM/ATOM records matching ligand_resname become the ligand;
-               all other ATOM records become the receptor. Hydrogens are kept
-               but flagged, since clash counting ignores them while bond
+    Behaviour: records matching ligand_resname become the ligand; every other
+               record becomes the receptor, cofactor and metal HETATM records
+               included — testing the ligand only against ATOM records let a
+               pose clash straight through a cofactor uncounted. Hydrogens are
+               kept but flagged, since clash counting ignores them while bond
                inference needs the heavy-atom graph only.
     """
     receptor, ligand = [], []
@@ -137,7 +139,7 @@ def read_complex(path: Path, ligand_resname: str = "LIG"):
             continue
         if rec["resname"] == ligand_resname:
             ligand.append(rec)
-        elif line.startswith("ATOM"):
+        else:
             receptor.append(rec)
     return receptor, ligand
 

@@ -204,14 +204,22 @@ def get_queue_view(jobs_dir: Path, recent: int = 20) -> dict:
             runtime estimate is historical and approximate — AutoDock timing
             varies widely with pocket, library and GPU contention.
     """
-    from datetime import datetime
+    from datetime import datetime, timezone
     import statistics
 
     def _p(ts):
+        # Parse an ISO timestamp to an aware UTC datetime. Timestamps are now
+        # written aware (…+00:00); a legacy naive stamp is assumed UTC so that
+        # aware/naive values never get subtracted (which would raise), and so
+        # the host/container clock mismatch that inflated running elapsed by the
+        # host's UTC offset cannot recur.
         try:
-            return datetime.fromisoformat(ts) if ts else None
+            dt = datetime.fromisoformat(ts) if ts else None
         except (ValueError, TypeError):
             return None
+        if dt is not None and dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
 
     buckets = {s: [] for s in ("running", "pending", "completed", "failed")}
     durations = {}
@@ -231,7 +239,7 @@ def get_queue_view(jobs_dir: Path, recent: int = 20) -> dict:
                         (ct - st).total_seconds())
 
     est = {t: statistics.median(v) for t, v in durations.items() if v}
-    now = datetime.now()
+    now = datetime.now(timezone.utc)
 
     def _row(j, state):
         st, ct = _p(j.get("started_at")), _p(j.get("completed_at"))

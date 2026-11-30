@@ -28,6 +28,10 @@ ARG CACHEBUST=1
 COPY *.py ./
 COPY templates/ ./templates/
 
+# The container runs as a non-root --user; files written via the device bridge
+# land owner-only, so bake in readable perms rather than depend on host modes.
+RUN chmod -R a+rX /app
+
 # ── Runtime directories (mounted from host) ───────────────────────────────────
 RUN mkdir -p /ligands /library /receptors /jobs/pending /jobs/running \
              /jobs/completed /jobs/failed

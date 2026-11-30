@@ -43,10 +43,10 @@ LIBRARY_DIR="$DATA_DIR/library"
 RECEPTORS_DIR="$DATA_DIR/receptors"
 JOBS_DIR="$DATA_DIR/jobs"
 
-LIGAND_IMAGE="markahix/ligand-library-manager:0.4"
+LIGAND_IMAGE="markahix/ligand-library-manager:0.6"
 RECEPTOR_IMAGE="markahix/receptor-library-manager:0.4"
-DOCKING_IMAGE="markahix/docking-engine:0.4"
-WEBUI_IMAGE="markahix/autodock-webui:0.4"
+DOCKING_IMAGE="markahix/docking-engine:0.6"
+WEBUI_IMAGE="markahix/autodock-webui:0.5"
 
 USER_ARG="--user $(id -u):$(id -g)"
 
@@ -358,7 +358,7 @@ cmd_dock() {
     inf "Submitting dock job: $receptor"
     python3 - << PYEOF
 import json, uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 job_id = f"dock_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
@@ -373,7 +373,7 @@ job = {
         "nrun":           $nrun,
         "max_failures":   5,
     },
-    "submitted_at": datetime.now().isoformat(),
+    "submitted_at": datetime.now(timezone.utc).isoformat(),
     "submitted_by": "run.sh",
 }
 path = Path("$JOBS_DIR/pending") / f"{job_id}.json"

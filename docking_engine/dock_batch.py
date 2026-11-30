@@ -26,6 +26,16 @@ from datetime import datetime
 from pathlib import Path
 
 
+# The docked ligand is stamped into every complex with this chain and residue
+# number, so each later stage identifies it by (resname, chain, resSeq) rather
+# than by record type. Splitting on HETATM alone swept the receptor's cofactor
+# records in with the ligand: their first atom then supplied the residue name,
+# chain and number for every reconstructed ligand hydrogen, and they escaped the
+# clash and ring-piercing check entirely.
+_LIG_CHAIN  = "A"
+_LIG_RESSEQ = "999"
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Library loading
 # ══════════════════════════════════════════════════════════════════════════════
@@ -274,6 +284,7 @@ def build_complex(fixed_pdb: Path, dlg_path: Path,
         fixed_lines = rec.readlines()
     flex_meta = (_parse_flex_pdbqt_atoms(flex_pdbqt)
                  if flex_pdbqt and flex_pdbqt.exists() else [])
+    lig_res = f"{name[:3].upper():>3s}"
 
     def _is_h(line):
         """True if this PDB/PDBQT line is a hydrogen atom."""
@@ -305,11 +316,16 @@ def build_complex(fixed_pdb: Path, dlg_path: Path,
 
     def _assemble(run_lines):
         """Assemble heavy-atom complex lines for one run: receptor with this
-        run's flex applied, TER, ligand as HETATM. Hydrogens stripped."""
+        run's flex applied, cofactors, TER, ligand as HETATM. Protein hydrogens
+        are stripped for rebuilding from the docked heavy atoms; cofactor
+        records pass through whole, since docking never moves them and the
+        hydrogens the input structure carried are the only correct ones
+        available. The ligand residue name is padded to three columns so a
+        short ligand name cannot shift every column after it."""
         lig_lines = (run_lines[:n_lig_atoms]
                      if n_lig_atoms > 0 and len(run_lines) > n_lig_atoms
                      else run_lines)
-        lig_out = [f"HETATM{l[6:17]}{name[:3].upper()} A 999{l[26:]}"
+        lig_out = [f"HETATM{l[6:17]}{lig_res} {_LIG_CHAIN}{_LIG_RESSEQ:>4s}{l[26:]}"
                    for l in lig_lines if not _is_h(l)]
         upd = _coord_updates(run_lines)
         out = []
@@ -324,7 +340,7 @@ def build_complex(fixed_pdb: Path, dlg_path: Path,
                 except IndexError:
                     pass
             if line.startswith(("ATOM","HETATM","TER")):
-                if line.startswith(("ATOM","HETATM")) and _is_h(line):
+                if line.startswith("ATOM") and _is_h(line):
                     continue
                 out.append(line if line.endswith("\n") else line + "\n")
         out.append("TER\n")
@@ -333,17 +349,21 @@ def build_complex(fixed_pdb: Path, dlg_path: Path,
         return out
 
     def _verdict(lines):
-        """complex_validity verdict for assembled lines. The ligand is the only
-        HETATM, so records split by record type — one clash/pierce metric for
-        the whole pipeline."""
+        """complex_validity verdict for assembled lines. The ligand is whatever
+        carries the stamped (resname, chain, resSeq); every other record,
+        protein ATOM and cofactor HETATM alike, is receptor — so a pose driven
+        into a cofactor is counted as the clash it is. One clash/pierce metric
+        for the whole pipeline."""
+        want = (lig_res.strip(), _LIG_CHAIN, _LIG_RESSEQ)
         rec_r, lig_r = [], []
         for ln in lines:
-            if ln.startswith("HETATM"):
-                a = cv._parse_atom(ln)
-                if a: lig_r.append(a)
-            elif ln.startswith("ATOM"):
-                a = cv._parse_atom(ln)
-                if a: rec_r.append(a)
+            if not ln.startswith(("ATOM", "HETATM")):
+                continue
+            a = cv._parse_atom(ln)
+            if not a:
+                continue
+            key = (ln[17:20].strip(), ln[21], ln[22:26].strip())
+            (lig_r if key == want else rec_r).append(a)
         return cv.validate(lig_r, rec_r, clash_max=0, core_mask=core_mask)
 
     # Walk the GA runs best-energy first and keep the first physically valid
@@ -368,9 +388,14 @@ def build_complex(fixed_pdb: Path, dlg_path: Path,
     with open(out_pdb, "w") as f:
         f.writelines(lines)
     try:
-        reconstruct_complex_hydrogens(out_pdb, ligand_template=h_template)
-    except Exception:
-        pass  # Non-fatal — complex kept without hydrogens
+        reconstruct_complex_hydrogens(
+            out_pdb, ligand_template=h_template,
+            ligand_key=(lig_res.strip(), _LIG_CHAIN, _LIG_RESSEQ))
+    except Exception as e:
+        # Non-fatal — the complex is kept without hydrogens, never deleted —
+        # but silence here hid the failure for a whole screening run.
+        print(f"\n  [WARN] hydrogen reconstruction failed for {name}: {e}",
+              flush=True)
 
     if v["valid"]:
         status = "OK" if rank == 0 else f"OK(valid pose {rank+1}/{n_runs})"

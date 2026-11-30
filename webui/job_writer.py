@@ -6,7 +6,7 @@ All paths are absolute host paths. Containers mirror them exactly.
 import json
 import re
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 _SAFE_PATH = re.compile(r'^[a-zA-Z0-9/_.\-]+$')
@@ -42,7 +42,7 @@ def submit_prep_ligands_job(jobs_dir: Path, library_dir: str,
             "conformers":  (int(opts["conformers"])
                             if opts.get("conformers") is not None else None),
         },
-        "submitted_at": datetime.now().isoformat(),
+        "submitted_at": datetime.now(timezone.utc).isoformat(),
         "submitted_by": "webui",
     }
     return _write(jobs_dir, job)
@@ -87,7 +87,7 @@ def submit_prep_receptor_job(jobs_dir: Path, pdb_path: str,
             "apron_reach":     float(apron_reach),
         },
         "metadata": metadata or {},
-        "submitted_at": datetime.now().isoformat(),
+        "submitted_at": datetime.now(timezone.utc).isoformat(),
         "submitted_by": "webui",
     }
     return _write(jobs_dir, job)
@@ -118,7 +118,7 @@ def submit_dock_job(jobs_dir: Path, receptor_dir: str, library_dir: str,
             "max_rot":        (int(opts["max_rot"])   if opts.get("max_rot")   else None),
             "compounds":      compounds,
         },
-        "submitted_at": datetime.now().isoformat(),
+        "submitted_at": datetime.now(timezone.utc).isoformat(),
         "submitted_by": "webui",
     }
     return _write(jobs_dir, job)

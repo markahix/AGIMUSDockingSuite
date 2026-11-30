@@ -52,6 +52,9 @@ WORKDIR /app
 ARG CACHEBUST=1
 COPY *.py ./
 
+# Container runs as a non-root --user; ensure copied files are readable.
+RUN chmod -R a+rX /app
+
 # ── Runtime directories ───────────────────────────────────────────────────────
 RUN mkdir -p /library /receptors
 

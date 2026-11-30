@@ -56,6 +56,44 @@ def _perp(v):
     return _norm(np.cross(v, ref))
 
 
+def _basis(A, R1=None, R2=None):
+    """
+    Orthonormal frame (rows ex, ey, ez) for a heavy atom at A, built from up to
+    two heavy reference positions. ex points A->R1; R2 (a second neighbour, or a
+    grandparent) fixes the azimuth, so re-expressing a hydrogen's offset in this
+    frame and rebuilding it from the docked references reproduces the real
+    H-A-R1 angle and the torsion about A-R1. With only R1 the angle alone is
+    reproduced (azimuth arbitrary); with neither, the world axes are used — a
+    degenerate case that does not arise for a hydrogen on a bonded heavy atom.
+    """
+    if R1 is None:
+        return np.eye(3)
+    ex = _norm(R1 - A)
+    if R2 is not None:
+        cz = np.cross(ex, R2 - A)
+        ez = _perp(ex) if np.linalg.norm(cz) < 1e-6 else _norm(cz)
+    else:
+        ez = _perp(ex)
+    ey = np.cross(ez, ex)
+    return np.array([ex, ey, ez])
+
+
+def _elem_hyb(element, coordination, stored=None):
+    """
+    Hybridisation for the legacy geometric fallback only (a template that
+    predates per-hydrogen local coordinates). O and S bearing a hydrogen are
+    bent/sp3 — never sp, which is what splayed hydroxyls to 180 deg; carbon
+    follows its bonded-atom count; nitrogen keeps the stored guess or defaults
+    to sp3.
+    """
+    e = (element or "C").upper()
+    if e in ("O", "S"):
+        return "sp3"
+    if e == "C":
+        return "sp" if coordination <= 2 else ("sp2" if coordination == 3 else "sp3")
+    return stored or "sp3"
+
+
 def _rotate(v, axis, angle):
     """Rodrigues rotation of v about axis by angle (radians)."""
     axis = _norm(axis)
@@ -181,10 +219,11 @@ def _place_hydrogens(center, heavy_neighbors, hybridization, bond_len, n_h):
 
 def build_ligand_h_template(pdb_path: Path) -> dict:
     """
-    Record, from the ORIGINAL ligand PDB, which hydrogens hang off which heavy
-    atom, their measured bond lengths, the parent's heavy-atom neighbours, and
-    the implied hybridisation. Geometry is rebuilt from the docked heavy atoms;
-    only the connectivity and bond lengths come from here.
+    Record, from the ORIGINAL ligand PDB, each hydrogen's position in the local
+    frame of its parent heavy atom (defined by recorded reference atoms). At
+    dock time the frame is rebuilt from the docked heavy atoms and the hydrogen
+    reapplied, carrying its true bond length, angle and — where two references
+    exist — torsion, without inferring hybridisation.
     """
     atoms = {}
     with open(pdb_path) as f:
@@ -226,16 +265,38 @@ def build_ligand_h_template(pdb_path: Path) -> dict:
         if not hs:
             continue
         heavy = [n for n in bonds[aname] if atoms[n]["element"] != "H"]
-        total = len(heavy) + len(hs)
-        hyb   = "sp" if total <= 2 else ("sp2" if total == 3 else "sp3")
+
+        # Reference atoms that define the local frame: a bonded heavy atom, then
+        # a second heavy neighbour if one exists, otherwise a heavy neighbour of
+        # the first (a grandparent). Two references pin the torsion; one pins
+        # only the bond angle; none (a hydrogen on an atom with no heavy
+        # neighbour) falls back to world axes.
+        refs = []
+        if heavy:
+            refs.append(heavy[0])
+            if len(heavy) >= 2:
+                refs.append(heavy[1])
+            else:
+                gp = next((n for n in bonds[heavy[0]]
+                           if atoms[n]["element"] != "H" and n != aname), None)
+                if gp:
+                    refs.append(gp)
+
+        A  = atom["pos"]
+        R1 = atoms[refs[0]]["pos"] if len(refs) >= 1 else None
+        R2 = atoms[refs[1]]["pos"] if len(refs) >= 2 else None
+        basis = _basis(A, R1, R2)
+
+        # Each hydrogen is stored as its offset from the parent heavy atom
+        # expressed in that frame, so its true geometry is carried to the docked
+        # pose without inferring hybridisation from the bonded-atom count.
         template[aname] = {
-            "element":         atom["element"],
-            "hybridization":   hyb,
-            "hydrogens":       [{"aname": h,
-                                 "bond_len": round(float(np.linalg.norm(
-                                     atom["pos"] - atoms[h]["pos"])), 4)}
-                                for h in hs],
-            "heavy_neighbors": heavy,
+            "element": atom["element"],
+            "refs":    refs,
+            "hydrogens": [{"aname": h,
+                           "local": [round(float(x), 4)
+                                     for x in basis @ (atoms[h]["pos"] - A)]}
+                          for h in hs],
         }
     return template
 
@@ -468,14 +529,18 @@ def reconstruct_residue_hydrogens(residue_lines, resname, prev_c=None):
                                               hyb, bond, len(h_names))):
             placed.append((h_name, p))
 
-    # Backbone: CA first (GLY has two HA), then the amide NH (absent on PRO).
-    if canonical == "GLY" and "CA" in res_tmpl:
-        run("CA", res_tmpl["CA"])
-    elif "CA" in backbone:
-        run("CA", backbone["CA"])
+    # The backbone templates apply only to a real amino-acid residue. Without
+    # this guard any residue carrying an atom named CA — a calcium ion, for
+    # one — picks up a spurious HA from the backbone template.
+    if {"N", "CA", "C"}.issubset(pos):
+        # CA first (GLY has two HA), then the amide NH (absent on PRO).
+        if canonical == "GLY" and "CA" in res_tmpl:
+            run("CA", res_tmpl["CA"])
+        elif "CA" in backbone:
+            run("CA", backbone["CA"])
 
-    if canonical != "PRO" and "N" in backbone:
-        run("N", backbone["N"])
+        if canonical != "PRO" and "N" in backbone:
+            run("N", backbone["N"])
 
     # Side chain
     for aname, entry in res_tmpl.items():
@@ -487,7 +552,15 @@ def reconstruct_residue_hydrogens(residue_lines, resname, prev_c=None):
 
 
 def reconstruct_ligand_hydrogens(heavy_lines, template):
-    """Returns a list of (aname, position) pairs for the ligand."""
+    """
+    Returns a list of (aname, position) pairs for the ligand.
+
+    Each hydrogen is transferred from the prepared ligand's known-good geometry:
+    its offset in the local frame of its parent heavy atom (from the recorded
+    reference atoms) is reapplied to the docked heavy atoms, reproducing the real
+    bond angle and, where two references exist, the torsion. A legacy template
+    without per-hydrogen local coordinates falls back to geometric placement.
+    """
     pos = {}
     for line in heavy_lines:
         if not line.startswith(("ATOM", "HETATM")):
@@ -505,13 +578,27 @@ def reconstruct_ligand_hydrogens(heavy_lines, template):
         h_defs = entry.get("hydrogens") or []
         if not h_defs:
             continue
-        neighbors = [pos[n] for n in entry.get("heavy_neighbors", []) if n in pos]
-        bond = sum(h["bond_len"] for h in h_defs) / len(h_defs)
-        for h_def, p in zip(h_defs,
-                            _place_hydrogens(pos[heavy], neighbors,
-                                             entry.get("hybridization", "sp3"),
-                                             bond, len(h_defs))):
-            placed.append((h_def["aname"], p))
+
+        if all("local" in h for h in h_defs):
+            refs = entry.get("refs", [])
+            R1 = pos[refs[0]] if len(refs) >= 1 and refs[0] in pos else None
+            R2 = pos[refs[1]] if len(refs) >= 2 and refs[1] in pos else None
+            A  = pos[heavy]
+            frame = _basis(A, R1, R2)          # rows ex, ey, ez
+            for h in h_defs:
+                H = A + frame.T @ np.asarray(h["local"], dtype=float)
+                placed.append((h["aname"], H))
+        else:
+            # Legacy template: place from hybridisation/bond length, element-
+            # corrected so O/S hydroxyls and thiols are never treated as sp.
+            neighbors = [pos[n] for n in entry.get("heavy_neighbors", []) if n in pos]
+            bond = sum(h.get("bond_len", 0.97) for h in h_defs) / len(h_defs)
+            hyb  = _elem_hyb(entry.get("element", "C"),
+                             len(entry.get("heavy_neighbors", [])) + len(h_defs),
+                             entry.get("hybridization"))
+            for h_def, p in zip(h_defs, _place_hydrogens(pos[heavy], neighbors,
+                                                         hyb, bond, len(h_defs))):
+                placed.append((h_def["aname"], p))
     return placed
 
 
@@ -520,32 +607,53 @@ def reconstruct_ligand_hydrogens(heavy_lines, template):
 # ══════════════════════════════════════════════════════════════════════════════
 
 def reconstruct_complex_hydrogens(complex_pdb: Path,
-                                   ligand_template: dict | None = None) -> None:
+                                   ligand_template: dict | None = None,
+                                   ligand_key: tuple | None = None) -> None:
     """
     Rewrite a hydrogen-stripped complex PDB with hydrogens rebuilt in place.
 
-    Hydrogens are emitted immediately after their parent residue's heavy
-    atoms and serials are renumbered sequentially. Appending them as a
-    trailing block, as a previous version did, leaves every hydrogen
-    non-contiguous with its residue, which stops viewers from bonding them.
+    Input:  complex_pdb     - complex written by build_complex: protein as ATOM,
+                              cofactors and the docked ligand as HETATM
+            ligand_template - per-hydrogen local-frame template for the ligand,
+                              or None to leave the ligand unprotonated
+            ligand_key      - (resname, chain, resSeq) stamped on the ligand by
+                              build_complex. Without it every HETATM record is
+                              taken to be ligand, which is correct only for a
+                              receptor that carries no cofactors.
+    Output: none - complex_pdb is rewritten in place.
+    Behaviour: records are sorted into protein residues, cofactor residues and
+               the ligand. Each protein residue's hydrogens are rebuilt from the
+               amino-acid table and emitted immediately after that residue's own
+               heavy atoms, so every hydrogen is contiguous with its residue; a
+               trailing block leaves viewers unable to bond them. Cofactor
+               records pass through untouched, keeping their input geometry and
+               whatever hydrogens the input structure carried: docking does not
+               move them, and inventing hydrogens on a metal or an
+               unparameterised cofactor would be a guess. The ligand's hydrogens
+               are rebuilt from the template and emitted after its heavy atoms.
+               Serials are renumbered sequentially across everything written.
     """
-    rec_lines, lig_lines = [], []
+    def _key(l):
+        return (l[17:20].strip(), l[21], l[22:26].strip())
+
+    want = tuple(ligand_key) if ligand_key is not None else None
+
+    order, groups, lig_lines = [], {}, []
     for line in Path(complex_pdb).read_text().splitlines(keepends=True):
-        if line.startswith("ATOM"):
-            rec_lines.append(line)
-        elif line.startswith("HETATM"):
+        if not line.startswith(("ATOM", "HETATM")):
+            continue
+        key = _key(line)
+        if (want is not None and key == want) or \
+           (want is None and line.startswith("HETATM")):
             lig_lines.append(line)
+            continue
+        gk = ("protein" if line.startswith("ATOM") else "cofactor", key)
+        if gk not in groups:
+            groups[gk] = []
+            order.append(gk)
+        groups[gk].append(line)
 
-    # Group receptor atoms by residue, preserving file order.
-    order, groups = [], {}
-    for line in rec_lines:
-        key = (line[21], line[22:26].strip(), line[17:20].strip())
-        if key not in groups:
-            groups[key] = []
-            order.append(key)
-        groups[key].append(line)
-
-    # Carbonyl C of each residue, for the next residue's amide H.
+    # Carbonyl C of a residue, for the next residue's amide H.
     def carbonyl_c(lines):
         for l in lines:
             if l[12:16].strip() == "C":
@@ -559,15 +667,22 @@ def reconstruct_complex_hydrogens(complex_pdb: Path,
     out, serial = [], 0
     prev_key, prev_c = None, None
 
-    for key in order:
-        chain, resseq, resname = key
-        lines = groups[key]
+    for gk in order:
+        kind, (resname, chain, resseq) = gk
+        lines = groups[gk]
+
+        if kind == "cofactor":
+            for l in lines:
+                serial += 1
+                out.append(l[:6] + f"{serial:5d}" + l[11:])
+            prev_key, prev_c = None, None   # a cofactor breaks the chain
+            continue
 
         # Only treat as a peptide neighbour if same chain and consecutive.
         use_prev = None
-        if prev_key is not None and prev_key[0] == chain:
+        if prev_key is not None and prev_key[1] == chain:
             try:
-                if int(resseq) - int(prev_key[1]) == 1:
+                if int(resseq) - int(prev_key[2]) == 1:
                     use_prev = prev_c
             except ValueError:
                 pass
@@ -581,7 +696,7 @@ def reconstruct_complex_hydrogens(complex_pdb: Path,
             out.append(_fmt_atom("ATOM", serial, aname, resname,
                                  chain, resseq, p, "H"))
 
-        prev_key, prev_c = key, carbonyl_c(lines)
+        prev_key, prev_c = (resname, chain, resseq), carbonyl_c(lines)
 
     out.append("TER\n")
 
@@ -591,9 +706,7 @@ def reconstruct_complex_hydrogens(complex_pdb: Path,
         out.append(l[:6] + f"{serial:5d}" + l[11:])
 
     if ligand_template and lig_lines:
-        lig_res   = lig_lines[0][17:20].strip() or "LIG"
-        lig_chain = lig_lines[0][21]
-        lig_seq   = lig_lines[0][22:26].strip()
+        lig_res, lig_chain, lig_seq = _key(lig_lines[0])
         for aname, p in reconstruct_ligand_hydrogens(lig_lines, ligand_template):
             serial += 1
             out.append(_fmt_atom("HETATM", serial, aname, lig_res,
