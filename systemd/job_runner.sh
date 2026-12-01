@@ -59,9 +59,9 @@ for _d in "$DATA_DIR/library" "$DATA_DIR/receptors" "$JOBS_DIR"; do
     fi
 done
 
-LIGAND_IMAGE="markahix/ligand-library-manager:0.8"
+LIGAND_IMAGE="markahix/ligand-library-manager:0.9"
 RECEPTOR_IMAGE="markahix/receptor-library-manager:0.4"
-DOCKING_IMAGE="markahix/docking-engine:0.7"
+DOCKING_IMAGE="markahix/docking-engine:0.8"
 
 USER_ARG="--user $(id -u):$(id -g)"
 

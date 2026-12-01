@@ -671,6 +671,20 @@ def generate_conformers(pdb_path: Path, atoms: list[dict],
         m1 = np.cross(n1, b2/np.linalg.norm(b2))
         return math.atan2(float(np.dot(m1,n2)), float(np.dot(n1,n2)))
 
+    # Z-matrix entries are (bond_len, bond_angle, dihedral, axis), where axis is
+    # the bond the dihedral actually turns, or None when the atom carries no
+    # usable dihedral.
+    #
+    # The dihedral placing atom `idx` is measured over ggp-gp-p-idx, so it is
+    # the torsion about the **gp-p** bond, not about the idx-p bond that `idx`
+    # sits on. The driver previously tested `(idx, p) in rot_set` and so turned
+    # a different bond than the one it had decided was rotatable: in Ligand_A1,
+    # 9 of 17 driven torsions turned a bond that was not rotatable, and every
+    # one of those was a ring bond. Rotating a ring bond in a spanning-tree
+    # rebuild tears the ring open — the ring-closure neighbour is reached the
+    # long way round and swings away — which inverts the handedness of a ring
+    # carbon. That is what the stereochemistry guard was firing on.
+    # Guard: tests/test_torsion_driver.py.
     zmat = {}
     for idx in order:
         p = parent[idx]
@@ -679,37 +693,54 @@ def generate_conformers(pdb_path: Path, atoms: list[dict],
         gp = parent[p]
         if gp < 0:
             zmat[idx] = (float(np.linalg.norm(coords[idx]-coords[p])),
-                         None, None, False); continue
+                         None, None, None); continue
         ggp = parent[gp]
         bl  = float(np.linalg.norm(coords[idx]-coords[p]))
         ba  = math.acos(max(-1.0, min(1.0, float(np.dot(
             (coords[gp]-coords[p]) / np.linalg.norm(coords[gp]-coords[p]),
             (coords[idx]-coords[p]) / bl)))))
         if ggp < 0:
-            zmat[idx] = (bl, ba, 0.0, False); continue
-        dih    = calc_dihedral_angle(coords[ggp], coords[gp], coords[p], coords[idx])
-        is_rot = (min(idx,p), max(idx,p)) in rot_set
-        zmat[idx] = (bl, ba, dih, is_rot)
+            zmat[idx] = (bl, ba, 0.0, None); continue
+        dih  = calc_dihedral_angle(coords[ggp], coords[gp], coords[p], coords[idx])
+        bond = (min(gp, p), max(gp, p))
+        zmat[idx] = (bl, ba, dih, bond if bond in rot_set else None)
 
-    def reconstruct(overrides):
+    # Atoms grouped by the bond their dihedral turns. Every child of p measured
+    # over the same gp-p axis has to receive the same angular delta: turning one
+    # of them while its siblings keep their recorded dihedrals does not rotate
+    # the bond, it shears p's substituents apart, which can invert p itself.
+    # Driving a delta per bond, rather than an absolute dihedral per atom, makes
+    # the operation a rigid rotation of everything beyond p about the gp-p axis
+    # — which is what a torsion is, and why it cannot change handedness.
+    axis_atoms: dict[tuple[int, int], list[int]] = {}
+    for idx in order:
+        entry = zmat.get(idx)
+        if entry and entry[3] is not None:
+            axis_atoms.setdefault(entry[3], []).append(idx)
+    rot_axes = list(axis_atoms)
+
+    def reconstruct(deltas):
+        """
+        Rebuild all coordinates, applying a per-bond angular delta.
+
+        Input:  deltas -- {(i, j): angle in radians} keyed by rotatable bond.
+                          A bond absent from the mapping keeps its input torsion.
+        Output: (n, 3) array of positions.
+        """
         pos = np.zeros((n, 3))
         for idx in order:
             entry = zmat.get(idx)
             if entry is None:
                 pos[idx] = coords[idx].copy(); continue
-            bl, ba, dih, is_rot = entry
+            bl, ba, dih, axis = entry
             p   = parent[idx]
             gp  = parent[p]  if p  >= 0 else -1
             ggp = parent[gp] if gp >= 0 else -1
             if ba is None or ggp < 0:
                 pos[idx] = coords[idx].copy(); continue
-            dih_use = overrides.get(idx, dih) if is_rot else dih
-            if dih_use is None: dih_use = 0.0
+            dih_use = (dih or 0.0) + (deltas.get(axis, 0.0) if axis else 0.0)
             pos[idx] = _nerf(pos[ggp], pos[gp], pos[p], bl, ba, dih_use)
         return pos
-
-    rot_indices = [idx for idx in order
-                   if zmat.get(idx) and zmat[idx][3]]
 
     # Reference handedness of the input, checked against every conformer below.
     # Rotating a torsion cannot change it: a centre's three neighbours are all
@@ -744,10 +775,15 @@ def generate_conformers(pdb_path: Path, atoms: list[dict],
             cur = parent[cur]; d += 1
         return d
 
-    weights = [tree_depth(idx) + 1 for idx in rot_indices] if rot_indices else []
+    # Weight by the depth of the bond being turned: a deeper bond moves a
+    # smaller subtree, so turning it is a finer move.
+    weights = [tree_depth(max(a, key=tree_depth)) + 1 for a in rot_axes] \
+              if rot_axes else []
     total_w = sum(weights) if weights else 1
 
-    current      = {idx: (zmat[idx][2] or 0.0) for idx in rot_indices}
+    # State is one angular delta per rotatable bond, all starting at zero: a
+    # delta of zero everywhere reproduces the input geometry exactly.
+    current      = {axis: 0.0 for axis in rot_axes}
     attempts     = 0
     max_attempts = n_confs * 100
     n_clash      = 0
@@ -755,18 +791,19 @@ def generate_conformers(pdb_path: Path, atoms: list[dict],
 
     while generated < n_confs and attempts < max_attempts:
         attempts += 1
-        if not rot_indices:
+        if not rot_axes:
             break
 
         probs      = [w / total_w for w in weights]
-        n_rotate   = random.randint(1, max(1, len(rot_indices) // 3))
-        to_rotate  = random.choices(rot_indices, weights=probs, k=n_rotate)
+        n_rotate   = random.randint(1, max(1, len(rot_axes) // 3))
+        to_rotate  = random.choices(rot_axes, weights=probs, k=n_rotate)
         override   = dict(current)
-        for idx in to_rotate:
+        for axis in to_rotate:
             if random.random() < 0.3:
-                override[idx] = random.uniform(-math.pi, math.pi)
+                override[axis] = random.uniform(-math.pi, math.pi)
             else:
-                override[idx] = current[idx] + random.uniform(-math.pi/3, math.pi/3)
+                override[axis] = current[axis] + random.uniform(-math.pi/3,
+                                                                math.pi/3)
 
         new_pos = reconstruct(override)
 

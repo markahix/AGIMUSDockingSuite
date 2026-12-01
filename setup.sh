@@ -162,11 +162,11 @@ hdr "Building Docker images"
 
 if ! $SKIP_BUILD; then
     # 1. Ligand library manager (CPU only — fast build)
-    echo "  Building markahix/ligand-library-manager:0.8 …"
-    docker build -t markahix/ligand-library-manager:0.8 \
+    echo "  Building markahix/ligand-library-manager:0.9 …"
+    docker build -t markahix/ligand-library-manager:0.9 \
         "$SCRIPT_DIR/ligand_library_manager" \
         || err "ligand-library-manager build failed"
-    ok "markahix/ligand-library-manager:0.8"
+    ok "markahix/ligand-library-manager:0.9"
 
     # 2. Receptor library manager (CPU — autogrid4)
     echo "  Building markahix/receptor-library-manager:0.4 …"
@@ -177,14 +177,14 @@ if ! $SKIP_BUILD; then
 
     # 3. Docking engine (GPU — longest build)
     if $BUILD_GPU; then
-        echo "  Building markahix/docking-engine:0.7 (CUDA_ARCH=$CUDA_ARCH) …"
+        echo "  Building markahix/docking-engine:0.8 (CUDA_ARCH=$CUDA_ARCH) …"
         echo "  This may take 10-20 minutes (compiling AutoDock-GPU from source)"
         docker build \
             --build-arg CUDA_ARCH="$CUDA_ARCH" \
-            -t markahix/docking-engine:0.7 \
+            -t markahix/docking-engine:0.8 \
             "$SCRIPT_DIR/docking_engine" \
             || err "docking-engine build failed"
-        ok "markahix/docking-engine:0.7 (sm_$CUDA_ARCH)"
+        ok "markahix/docking-engine:0.8 (sm_$CUDA_ARCH)"
     else
         warn "Skipping docking-engine (no GPU)"
     fi
