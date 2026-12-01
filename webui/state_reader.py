@@ -143,17 +143,74 @@ def get_receptor_models(receptor_dir: Path) -> list[dict]:
         return []
 
 
+def get_ligand_attempts(receptor_dir: Path, ligand_name: str) -> list[dict]:
+    """
+    Every recorded docking attempt for one ligand, newest first.
+
+    Input:  receptor_dir - the receptor's directory
+            ligand_name  - ligand to read
+    Output: list of attempt dicts, newest first; [] when nothing is logged
+
+    dock_batch appends one JSON line per attempt to
+    results/attempts/<ligand>.jsonl. results.csv still carries only the best
+    attempt, so this is where the spread from repeated --force runs lives.
+    A malformed line is skipped rather than discarding the whole history,
+    because the log is append-only and may have a torn tail.
+    """
+    path = receptor_dir / "results" / "attempts" / f"{ligand_name}.jsonl"
+    if not path.exists():
+        return []
+    out = []
+    try:
+        for line in path.read_text().splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    except Exception:
+        return []
+    out.sort(key=lambda a: a.get("attempted_at", ""), reverse=True)
+    return out
+
+
 def get_receptor_results(receptor_dir: Path) -> list[dict]:
-    """Return results from results.csv for a receptor."""
+    """
+    Return results from results.csv for a receptor, with attempts attached.
+
+    Input:  receptor_dir - the receptor's directory
+    Output: list of row dicts; each gains "attempts" (newest first) and
+            "n_attempts". Rows without a log get [] and 0, so a receptor
+            docked before attempt logging existed renders unchanged.
+    """
     import csv
     csv_path = receptor_dir / "results" / "results.csv"
     if not csv_path.exists():
         return []
     try:
         with open(csv_path) as f:
-            return list(csv.DictReader(f))
+            rows = list(csv.DictReader(f))
     except Exception:
         return []
+    for r in rows:
+        attempts = get_ligand_attempts(receptor_dir, r.get("name", ""))
+        r["attempts"] = attempts
+        r["n_attempts"] = len(attempts)
+        scores = []
+        for a in attempts:
+            try:
+                scores.append(float(a.get("score")))
+            except (TypeError, ValueError):
+                continue
+        # Spread is what replicates are for, so compute it once here rather
+        # than in the template.
+        r["score_spread"] = (round(max(scores) - min(scores), 3)
+                             if len(scores) > 1 else None)
+        r["score_best"]   = round(min(scores), 3) if scores else None
+        r["score_worst"]  = round(max(scores), 3) if scores else None
+    return rows
 
 
 # ══════════════════════════════════════════════════════════════════════════════

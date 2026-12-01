@@ -14,6 +14,8 @@ Usage:
 import argparse
 import csv
 import json
+import os
+import socket
 from reconstruct_hydrogens import (reconstruct_complex_hydrogens,
                                     build_ligand_h_template)
 import chirality
@@ -466,17 +468,184 @@ def load_existing_results(results_csv: Path) -> dict:
 
 
 def archive_result(results_dir: Path, ligand_name: str):
+    """
+    Copy a ligand's current complex and the results CSV aside before a re-dock.
+
+    Input:  results_dir - the receptor's results directory
+            ligand_name - ligand being re-docked
+    Output: path to the archived complex, or None if there was none to archive
+
+    The returned path matters: when a re-dock scores worse than what is already
+    recorded, the previous complex has to be put back so that results.csv and
+    complexes/complex_<ligand>.pdb describe the same pose.
+    """
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     complex_path = results_dir/"complexes"/f"complex_{ligand_name}.pdb"
+    archived = None
     if complex_path.exists():
         arch = results_dir/"complexes"/"archive"
         arch.mkdir(exist_ok=True)
-        shutil.copy2(complex_path, arch/f"complex_{ligand_name}_{ts}.pdb")
+        archived = _unique_path(arch, f"complex_{ligand_name}_{ts}", ".pdb")
+        shutil.copy2(complex_path, archived)
     csv_path = results_dir/"results.csv"
     if csv_path.exists():
         arch = results_dir/"results_archive"
         arch.mkdir(exist_ok=True)
-        shutil.copy2(csv_path, arch/f"results_{ts}.csv")
+        shutil.copy2(csv_path, _unique_path(arch, f"results_{ts}", ".csv"))
+    return archived
+
+
+def _unique_path(directory: Path, stem: str, suffix: str) -> Path:
+    """
+    A path under `directory` that does not already exist.
+
+    Input:  directory - destination directory
+            stem      - filename stem, usually including a timestamp
+            suffix    - file extension, with the dot
+    Output: an unused Path
+
+    Timestamps at second resolution collide: two attempts recorded inside the
+    same second silently overwrote each other, so a replicate's pose was lost
+    while its row claimed to point at it. Rare for real docking runs, certain
+    in tests, and the cost of being sure is one stat() call.
+    """
+    candidate = directory / f"{stem}{suffix}"
+    if not candidate.exists():
+        return candidate
+    n = 2
+    while True:
+        candidate = directory / f"{stem}_{n}{suffix}"
+        if not candidate.exists():
+            return candidate
+        n += 1
+
+
+def _ligand_heavy_coords(pdb_path: Path):
+    """
+    Heavy-atom coordinates of the ligand in a complex, keyed by atom name.
+
+    Input:  pdb_path - a complex PDB
+    Output: dict {atom name: (x, y, z)}, empty if the file is absent
+
+    The ligand is found by chain and residue number rather than residue name:
+    build_complex stamps every ligand as chain A, resSeq 999, whereas the
+    residue name is derived from the ligand's own name and is not a constant.
+    """
+    out = {}
+    if not pdb_path.exists():
+        return out
+    for line in pdb_path.read_text().splitlines():
+        if not line.startswith(("ATOM", "HETATM")):
+            continue
+        if line[21:22] != _LIG_CHAIN or line[22:26].strip() != _LIG_RESSEQ:
+            continue
+        elem = (line[76:78].strip() or line[12:16].strip()[:1]).upper()
+        if elem == "H":
+            continue
+        out[line[12:16].strip()] = (float(line[30:38]), float(line[38:46]),
+                                    float(line[46:54]))
+    return out
+
+
+def pose_rmsd(pdb_a: Path, pdb_b: Path) -> float | None:
+    """
+    In-place heavy-atom RMSD between the ligands of two complexes.
+
+    Input:  pdb_a, pdb_b - complex PDBs
+    Output: RMSD in angstroms, or None when either pose is unreadable or the
+            two share no atom names
+
+    No superposition: both complexes are in the same receptor frame, so the
+    question is how far the ligand moved, not how similar its shape is. Atoms
+    are matched by name because index order differs between PDBQT branch order
+    and PDB output.
+    """
+    A, B = _ligand_heavy_coords(pdb_a), _ligand_heavy_coords(pdb_b)
+    shared = [k for k in A if k in B]
+    if not shared:
+        return None
+    total = 0.0
+    for k in shared:
+        total += sum((A[k][i] - B[k][i]) ** 2 for i in range(3))
+    return round((total / len(shared)) ** 0.5, 3)
+
+
+def record_attempt(results_dir: Path, row: dict, previous_complex: Path | None):
+    """
+    Append one docking attempt to the ligand's append-only attempt log.
+
+    Input:  results_dir      - the receptor's results directory
+            row              - the result row just produced by dock_ligand
+            previous_complex - archived complex from before this attempt, if any
+    Output: the attempt record that was written, or None if nothing was written
+
+    Every attempt is kept, winner or not. results.csv continues to carry one
+    row per ligand -- the best attempt -- so existing consumers are unaffected,
+    while the log preserves the spread that repeated --force runs produce. That
+    spread is the entire point of running replicates: AutoDock-GPU seeds its GA
+    from the clock, so two identical inputs give different scores, and a
+    "keep the better score" rule silently discarded every measurement but one.
+
+    A single JSON line is appended. Writes shorter than PIPE_BUF are atomic on
+    POSIX, so two hosts docking the same receptor cannot interleave a record.
+    """
+    name = row.get("name")
+    if not name:
+        return None
+    attempts_dir = results_dir/"attempts"
+    attempts_dir.mkdir(exist_ok=True)
+    poses_dir = results_dir/"complexes"/"attempts"
+    poses_dir.mkdir(parents=True, exist_ok=True)
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    live = results_dir/"complexes"/f"complex_{name}.pdb"
+    kept = None
+    if live.exists():
+        kept = _unique_path(poses_dir, f"complex_{name}_{ts}", ".pdb")
+        shutil.copy2(live, kept)
+
+    rec = {
+        "name":                name,
+        "attempted_at":        row.get("docked_at") or datetime.now().isoformat(),
+        "score":               row.get("score", ""),
+        "status":              row.get("status", ""),
+        "validation":          row.get("validation", ""),
+        "n_receptor_models":   row.get("n_receptor_models", ""),
+        "n_ligand_conformers": row.get("n_ligand_conformers", ""),
+        "complex":             str(kept) if kept else "",
+        "host":                socket.gethostname(),
+        "image":               os.environ.get("AUTODOCK_DOCKING_IMAGE", ""),
+        "rmsd_to_previous":    (pose_rmsd(live, previous_complex)
+                                if previous_complex and live.exists() else None),
+    }
+    with open(attempts_dir/f"{name}.jsonl", "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    return rec
+
+
+def load_attempts(results_dir: Path, ligand_name: str) -> list[dict]:
+    """
+    Every recorded attempt for one ligand, oldest first.
+
+    Input:  results_dir - the receptor's results directory
+            ligand_name - ligand to read
+    Output: list of attempt dicts; malformed lines are skipped rather than
+            aborting, since the log is append-only and a torn tail must not
+            make the whole history unreadable
+    """
+    path = results_dir/"attempts"/f"{ligand_name}.jsonl"
+    if not path.exists():
+        return []
+    out = []
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return out
 
 
 def write_results_csv(results_dir: Path, rows: list[dict]):
@@ -837,8 +1006,9 @@ def main():
                 break
             continue
 
+        previous_complex = None
         if name in existing and args.force:
-            archive_result(results_dir, name)
+            previous_complex = archive_result(results_dir, name)
 
         row     = dock_ligand(entry, conformations, results_dir,
                               args.nrun, args.use_conformers)
@@ -847,12 +1017,35 @@ def main():
                      if row["score"] else "FAILED")
         print(f"{score_str}  [{row['validation']}]  ({elapsed:.1f}s)")
 
-        # Keep better score if re-docking
+        # Record every attempt before deciding which one results.csv keeps.
+        # AutoDock-GPU seeds its GA from the clock, so repeated --force runs on
+        # identical inputs give different scores; that spread is the point of
+        # running replicates and used to be thrown away here.
+        attempt = record_attempt(results_dir, row, previous_complex)
+        if attempt:
+            n_att = len(load_attempts(results_dir, name))
+            extra = ""
+            if attempt.get("rmsd_to_previous") is not None:
+                extra = f", {attempt['rmsd_to_previous']:.2f} A from the previous pose"
+            print(f"        attempt {n_att} recorded{extra}")
+
+        # results.csv keeps the best attempt. When an earlier one wins, the
+        # complex on disk has to go back with it: build_complex has already
+        # overwritten complexes/complex_<name>.pdb, and leaving it would make
+        # the CSV row and the complex describe different poses.
         if name in existing and row["score"] and existing[name].get("score"):
             try:
                 if float(row["score"]) > float(existing[name]["score"]):
-                    print(f"        NOTE: previous score {existing[name]['score']} was better")
+                    print(f"        NOTE: previous score {existing[name]['score']} "
+                          f"was better — keeping it")
                     row = existing[name]
+                    live = results_dir/"complexes"/f"complex_{name}.pdb"
+                    if previous_complex and Path(previous_complex).exists():
+                        shutil.copy2(previous_complex, live)
+                    else:
+                        print(f"        [WARN] {name}: no archived complex to "
+                              f"restore — results.csv and the complex on disk "
+                              f"now describe different poses")
             except (ValueError, TypeError): pass
 
         all_results[name] = row

@@ -177,24 +177,24 @@ if ! $SKIP_BUILD; then
 
     # 3. Docking engine (GPU — longest build)
     if $BUILD_GPU; then
-        echo "  Building markahix/docking-engine:0.8 (CUDA_ARCH=$CUDA_ARCH) …"
+        echo "  Building markahix/docking-engine:0.9 (CUDA_ARCH=$CUDA_ARCH) …"
         echo "  This may take 10-20 minutes (compiling AutoDock-GPU from source)"
         docker build \
             --build-arg CUDA_ARCH="$CUDA_ARCH" \
-            -t markahix/docking-engine:0.8 \
+            -t markahix/docking-engine:0.9 \
             "$SCRIPT_DIR/docking_engine" \
             || err "docking-engine build failed"
-        ok "markahix/docking-engine:0.8 (sm_$CUDA_ARCH)"
+        ok "markahix/docking-engine:0.9 (sm_$CUDA_ARCH)"
     else
         warn "Skipping docking-engine (no GPU)"
     fi
 
     # 4. Web UI (lightweight — fast build)
-    echo "  Building markahix/autodock-webui:0.6 …"
-    docker build -t markahix/autodock-webui:0.6 \
+    echo "  Building markahix/autodock-webui:0.7 …"
+    docker build -t markahix/autodock-webui:0.7 \
         "$SCRIPT_DIR/webui" \
         || err "autodock-webui build failed"
-    ok "markahix/autodock-webui:0.6"
+    ok "markahix/autodock-webui:0.7"
 else
     warn "Skipping builds (--skip-build)"
 fi

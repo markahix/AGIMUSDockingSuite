@@ -61,7 +61,7 @@ done
 
 LIGAND_IMAGE="markahix/ligand-library-manager:0.9"
 RECEPTOR_IMAGE="markahix/receptor-library-manager:0.4"
-DOCKING_IMAGE="markahix/docking-engine:0.8"
+DOCKING_IMAGE="markahix/docking-engine:0.9"
 
 USER_ARG="--user $(id -u):$(id -g)"
 

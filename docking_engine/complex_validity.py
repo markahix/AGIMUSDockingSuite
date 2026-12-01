@@ -445,9 +445,148 @@ def core_occupancy(ligand, core_mask):
     return sum(1 for a in lig if _core_contains(a["xyz"], core_mask)) / len(lig)
 
 
+# Radius for the contact count used by burial_engagement, angstroms. 6.0 puts
+# a heavy atom's first and second coordination shells in range, which is what
+# distinguishes a groove from open solvent; smaller radii are dominated by the
+# ligand's own packing and larger ones stop discriminating.
+_BURIAL_RADIUS = 6.0
+
+# A ligand atom counts as engaged when its contact count reaches this percentile
+# of the receptor's own atoms. The 25th is roughly the surface/interior divide
+# for a globular protein, so the test reads as "as enclosed as a typical
+# non-surface residue".
+_BURIAL_PERCENTILE = 25.0
+
+
+def burial_engagement(ligand, receptor, radius: float = _BURIAL_RADIUS,
+                      percentile: float = _BURIAL_PERCENTILE,
+                      receptor_cut: float | None = None):
+    """
+    Fraction of ligand heavy atoms as enclosed as the receptor's own interior.
+
+    Input:  ligand, receptor - atom-record lists from read_complex
+            radius     - contact-counting radius in angstroms
+            percentile - receptor percentile defining "engaged"
+            receptor_cut - a contact count from receptor_burial_cut(); pass it
+                        to skip recomputing the receptor's own distribution
+    Output: dict with engaged_fraction (0-1), ligand_median contacts,
+            receptor_cut (the contact count at the chosen percentile), and
+            receptor_median; engaged_fraction is 0.0 when either list is empty
+
+    For each heavy atom the number of receptor heavy atoms within `radius` is
+    counted, then compared against the same statistic computed over the
+    receptor's own atoms. Calibrating against the receptor removes any
+    dependence on protein size, ligand size or grid spacing, so no per-site
+    tuning is needed.
+
+    This exists because core occupancy answers the wrong question on a surface
+    groove. On Heparanase the measured core is ~55 A^3 and sits ~5.5 A from
+    where the ligand actually binds, so a 62-heavy-atom ligand was reported at
+    3-8% occupancy against a 30% threshold that would have required ~360 A^3 of
+    core -- unsatisfiable by a factor of six, and measured against a void that
+    is not the binding site. Containment in an enclosed volume is the right
+    question for anchor placement; contact with the protein is the right
+    question for pose acceptance.
+    """
+    import numpy as np
+
+    lig = [a for a in ligand if not a["is_h"]]
+    rec = [a for a in receptor if not a["is_h"]]
+    if not lig or not rec:
+        return {"engaged_fraction": 0.0, "ligand_median": 0.0,
+                "receptor_cut": 0.0, "receptor_median": 0.0}
+
+    R = np.array([a["xyz"] for a in rec], dtype=float)
+    L = np.array([a["xyz"] for a in lig], dtype=float)
+    r2 = radius * radius
+
+    # Uniform cell list at the contact radius: every neighbour of a point lies
+    # in its own cell or one of the 26 around it. Counting all pairs directly
+    # is O(n^2) -- 13 million distance evaluations for a 3600-atom receptor --
+    # and this runs once per candidate pose, so the grid is not a premature
+    # optimisation but the difference between usable and not.
+    origin = R.min(axis=0) - radius
+    cells = np.floor((R - origin) / radius).astype(np.int64)
+    dims = cells.max(axis=0) + 3
+    flat = (cells[:, 0] * dims[1] + cells[:, 1]) * dims[2] + cells[:, 2]
+    order = np.argsort(flat, kind="stable")
+    flat_sorted = flat[order]
+    R_sorted = R[order]
+    starts = np.searchsorted(flat_sorted, np.arange(flat_sorted[-1] + 2),
+                             side="left")
+
+    offsets = np.array([(i, j, k)
+                        for i in (-1, 0, 1)
+                        for j in (-1, 0, 1)
+                        for k in (-1, 0, 1)], dtype=np.int64)
+
+    def counts(P, self_pairs):
+        out = np.zeros(len(P), dtype=np.int64)
+        pc = np.floor((P - origin) / radius).astype(np.int64)
+        for i, p in enumerate(P):
+            total = 0
+            for off in offsets:
+                c = pc[i] + off
+                if np.any(c < 0) or np.any(c >= dims):
+                    continue
+                f = (c[0] * dims[1] + c[1]) * dims[2] + c[2]
+                if f + 1 >= len(starts):
+                    continue
+                lo, hi = starts[f], starts[f + 1]
+                if hi <= lo:
+                    continue
+                d = R_sorted[lo:hi] - p
+                total += int((np.einsum("ij,ij->i", d, d) < r2).sum())
+            out[i] = total
+        return out - (1 if self_pairs else 0)
+
+    lig_counts = counts(L, False)
+    if receptor_cut is None:
+        rec_counts = counts(R, True)  # an atom is within radius of itself
+        cut = float(np.percentile(rec_counts, percentile))
+        rec_median = float(np.median(rec_counts))
+    else:
+        cut = float(receptor_cut)
+        rec_median = float("nan")     # not recomputed when the cut is supplied
+    return {
+        "engaged_fraction": float((lig_counts >= cut).mean()),
+        "ligand_median": float(np.median(lig_counts)),
+        "receptor_cut": cut,
+        "receptor_median": rec_median,
+    }
+
+
+def receptor_burial_cut(receptor, radius: float = _BURIAL_RADIUS,
+                        percentile: float = _BURIAL_PERCENTILE):
+    """
+    The contact count at `percentile` of the receptor's own heavy atoms.
+
+    Input:  receptor   - atom-record list
+            radius     - contact-counting radius in angstroms
+            percentile - percentile to take
+    Output: float contact count, or 0.0 for an empty receptor
+
+    Counting the receptor against itself is ~59x the work of counting a
+    62-atom ligand against it, and the answer does not change from pose to
+    pose. Compute it once per receptor model and hand it to
+    burial_engagement(), which turns a ~1 s call into ~0.02 s.
+    """
+    import numpy as np
+
+    rec = [a for a in receptor if not a["is_h"]]
+    if not rec:
+        return 0.0
+    probe = burial_engagement(rec[:1], receptor, radius, percentile)
+    return probe["receptor_cut"]
+
+
 def validate(ligand, receptor, clash_scale: float = _CLASH_SCALE,
              clash_max: int = 0, max_ring: int = 8, ring_margin: float = 0.0,
-             core_mask=None, min_core: float = 0.3):
+             core_mask=None, min_core: float = 0.3,
+             min_engaged: float | None = None,
+             burial_radius: float = _BURIAL_RADIUS,
+             burial_percentile: float = _BURIAL_PERCENTILE,
+             receptor_cut: float | None = None):
     """
     Full physical-validity verdict for a ligand pose against a receptor.
 
@@ -455,12 +594,20 @@ def validate(ligand, receptor, clash_scale: float = _CLASH_SCALE,
             clash_scale, clash_max, max_ring, ring_margin - thresholds
             core_mask - optional RLE pocket core; when given, the pose must put
                         at least min_core of its heavy atoms inside the pocket
+            min_engaged - optional burial threshold; when given, the pose must
+                        have at least this fraction of heavy atoms as enclosed
+                        as the receptor's own interior
+            burial_radius, burial_percentile - burial measurement parameters
     Output: dict with keys clashes, clash_ok, piercings, pierce_ok,
-            core_fraction, core_ok, valid
+            core_fraction, core_ok, burial (the burial_engagement dict),
+            engaged_fraction, engaged_ok, valid
     Behaviour: the pose is valid only when clashes <= clash_max AND no bond
-               threads a ring AND (if a core mask is supplied) enough of the
-               ligand sits in the pocket core. Ring-piercing and surface-parking
-               are never traded off against score.
+               threads a ring AND every supplied site criterion passes.
+               Ring-piercing is never traded off against score.
+
+               Burial is always measured and reported, but only enforced when
+               min_engaged is set, so adding it cannot change any existing
+               verdict until a caller opts in. Core occupancy is unchanged.
     """
     clashes = count_clashes(ligand, receptor, clash_scale)
     piercings = find_piercings(ligand, receptor, max_ring, ring_margin)
@@ -468,10 +615,16 @@ def validate(ligand, receptor, clash_scale: float = _CLASH_SCALE,
     pierce_ok = len(piercings) == 0
     core_frac = core_occupancy(ligand, core_mask)
     core_ok = (core_mask is None) or (core_frac >= min_core)
+    burial = burial_engagement(ligand, receptor, burial_radius,
+                               burial_percentile, receptor_cut)
+    engaged = burial["engaged_fraction"]
+    engaged_ok = (min_engaged is None) or (engaged >= min_engaged)
     return {"clashes": clashes, "clash_ok": clash_ok,
             "piercings": piercings, "pierce_ok": pierce_ok,
             "core_fraction": round(core_frac, 3), "core_ok": core_ok,
-            "valid": clash_ok and pierce_ok and core_ok}
+            "burial": burial, "engaged_fraction": round(engaged, 3),
+            "engaged_ok": engaged_ok,
+            "valid": clash_ok and pierce_ok and core_ok and engaged_ok}
 
 
 # ══════════════════════════════════════════════════════════════════════════════

@@ -59,6 +59,7 @@
       <th data-sort>Ligand</th>
       <th data-sort>Score (kcal/mol)</th>
       <th data-sort>Validation</th>
+      <th data-sort>Runs</th>
       <th data-sort>R models</th>
       <th data-sort>Conformers</th>
       <th data-sort>Docked</th>
@@ -91,6 +92,26 @@
           <span class="badge badge-gray">{{ r.validation or '—' }}</span>
         {% endif %}
       </td>
+      <td data-val="{{ r.n_attempts or 0 }}">
+        {% if r.n_attempts and r.n_attempts > 1 %}
+          <button class="btn btn-ghost attempt-toggle"
+                  data-target="att-{{ loop.index }}"
+                  style="padding:0.15rem 0.45rem;font-size:0.78rem;"
+                  title="{{ r.n_attempts }} docking runs recorded">
+            <span class="caret">▸</span> {{ r.n_attempts }}
+          </button>
+          {% if r.score_spread %}
+            <span class="muted" style="font-size:0.72rem;"
+                  title="difference between best and worst run">
+              ±{{ "%.2f"|format(r.score_spread) }}
+            </span>
+          {% endif %}
+        {% elif r.n_attempts %}
+          <span class="muted" style="font-size:0.78rem;">1</span>
+        {% else %}
+          <span class="muted">—</span>
+        {% endif %}
+      </td>
       <td>{{ r.n_receptor_models }}</td>
       <td>{{ r.n_ligand_conformers }}</td>
       <td class="muted" style="font-size:0.78rem;">
@@ -105,6 +126,56 @@
         {% endif %}
       </td>
     </tr>
+    {% if r.n_attempts and r.n_attempts > 1 %}
+    <tr class="attempt-block" id="att-{{ loop.index }}" style="display:none;">
+      <td colspan="9" style="padding:0 0 0.6rem 2.5rem;background:rgba(0,0,0,0.02);">
+        <table style="width:auto;font-size:0.8rem;margin:0.4rem 0;">
+          <thead><tr>
+            <th style="padding:0.2rem 0.8rem 0.2rem 0;">Run</th>
+            <th style="padding:0.2rem 0.8rem;">Score</th>
+            <th style="padding:0.2rem 0.8rem;">Validation</th>
+            <th style="padding:0.2rem 0.8rem;"
+                title="heavy-atom RMSD to the pose this run replaced">Δ pose</th>
+            <th style="padding:0.2rem 0.8rem;">When</th>
+            <th style="padding:0.2rem 0.8rem;">Host</th>
+          </tr></thead>
+          <tbody>
+          {% for a in r.attempts %}
+          <tr>
+            <td style="padding:0.15rem 0.8rem 0.15rem 0;" class="muted">
+              {{ r.attempts|length - loop.index0 }}
+            </td>
+            <td style="padding:0.15rem 0.8rem;">
+              {% if a.score %}
+                {% set sa = a.score|float %}
+                <span class="{% if r.score and sa == r.score|float %}score-good{% endif %}">
+                  {{ "%.3f"|format(sa) }}
+                </span>
+                {% if r.score and sa == r.score|float %}
+                  <span class="badge badge-green"
+                        style="font-size:0.65rem;padding:0 0.3rem;">best</span>
+                {% endif %}
+              {% else %}<span class="muted">—</span>{% endif %}
+            </td>
+            <td style="padding:0.15rem 0.8rem;" class="muted">
+              {{ a.validation or '—' }}
+            </td>
+            <td style="padding:0.15rem 0.8rem;" class="muted">
+              {% if a.rmsd_to_previous is not none %}
+                {{ "%.2f"|format(a.rmsd_to_previous) }} Å
+              {% else %}—{% endif %}
+            </td>
+            <td style="padding:0.15rem 0.8rem;" class="muted">
+              {{ a.attempted_at[:19]|replace('T',' ') if a.attempted_at else '—' }}
+            </td>
+            <td style="padding:0.15rem 0.8rem;" class="muted">{{ a.host or '—' }}</td>
+          </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </td>
+    </tr>
+    {% endif %}
     {% endfor %}
     </tbody>
   </table>
@@ -123,10 +194,30 @@ function applyFilters() {
     const isClash  = row.classList.contains('clash-row');
     const noScore  = row.classList.contains('no-score-row');
     const matches  = row.textContent.toLowerCase().includes(q);
-    row.style.display =
-      matches && !(hideClash && isClash) && !(hideNone && noScore) ? '' : 'none';
+    const show = matches && !(hideClash && isClash) && !(hideNone && noScore);
+    row.style.display = show ? '' : 'none';
+    // A hidden ligand must take its expanded attempts with it, otherwise a
+    // filter leaves orphaned sub-rows behind.
+    const btn = row.querySelector('.attempt-toggle');
+    if (btn) {
+      const block = document.getElementById(btn.dataset.target);
+      if (block && !show) {
+        block.style.display = 'none';
+        btn.querySelector('.caret').textContent = '\u25B8';
+      }
+    }
   });
 }
+
+document.querySelectorAll('.attempt-toggle').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const block = document.getElementById(btn.dataset.target);
+    if (!block) return;
+    const open = block.style.display !== 'none';
+    block.style.display = open ? 'none' : '';
+    btn.querySelector('.caret').textContent = open ? '\u25B8' : '\u25BE';
+  });
+});
 
 ['search','hide-clash','hide-noscorer'].forEach(id => {
   document.getElementById(id).addEventListener('input', applyFilters);
