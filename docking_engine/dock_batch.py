@@ -16,6 +16,7 @@ import csv
 import json
 from reconstruct_hydrogens import (reconstruct_complex_hydrogens,
                                     build_ligand_h_template)
+import chirality
 import shutil
 import sqlite3
 import subprocess
@@ -251,7 +252,8 @@ def build_complex(fixed_pdb: Path, dlg_path: Path,
                   n_lig_atoms: int = 0,
                   flex_pdbqt: Path | None = None,
                   h_template: dict | None = None,
-                  core_mask: dict | None = None) -> dict:
+                  core_mask: dict | None = None,
+                  chir_sig: dict | None = None) -> dict:
     runs: dict = {}
     current_run = current_e = None
     current_lines = []
@@ -385,6 +387,34 @@ def build_complex(fixed_pdb: Path, dlg_path: Path,
         chosen = fallback
 
     energy, lines, v, rank = chosen
+
+    # Stereochemistry of the pose actually kept. Docking only places and rotates
+    # the ligand it is given, so an inverted centre cannot come from the search —
+    # it means the conformer handed to AutoDock was already the wrong molecule.
+    # Checked once on the chosen pose rather than per GA run, because it is a
+    # property of the input, not of the pose. Never rejects the complex
+    # (complexes are never deleted); it reports, loudly.
+    stereo_bad = []
+    if chir_sig:
+        want_key = (lig_res.strip(), _LIG_CHAIN, _LIG_RESSEQ)
+        lig_pos = {}
+        for ln in lines:
+            if not ln.startswith("HETATM"):
+                continue
+            if (ln[17:20].strip(), ln[21], ln[22:26].strip()) != want_key:
+                continue
+            try:
+                lig_pos[ln[12:16].strip()] = (float(ln[30:38]), float(ln[38:46]),
+                                              float(ln[46:54]))
+            except (ValueError, IndexError):
+                continue
+        stereo_bad = chirality.verify(chir_sig, lig_pos)
+        if stereo_bad:
+            n_c = len(chir_sig.get("centres", []))
+            print(f"\n  [WARN] {name}: "
+                  f"{chirality.describe(stereo_bad, n_c)} — the docked conformer "
+                  f"is not the input molecule; re-prep this ligand", flush=True)
+
     with open(out_pdb, "w") as f:
         f.writelines(lines)
     try:
@@ -397,10 +427,12 @@ def build_complex(fixed_pdb: Path, dlg_path: Path,
         print(f"\n  [WARN] hydrogen reconstruction failed for {name}: {e}",
               flush=True)
 
-    if v["valid"]:
+    if v["valid"] and not stereo_bad:
         status = "OK" if rank == 0 else f"OK(valid pose {rank+1}/{n_runs})"
     else:
         parts = []
+        if stereo_bad:
+            parts.append(f"STEREO({len(stereo_bad)} inverted)")
         if v["clashes"] > 0:
             parts.append(f"CLASH({v['clashes']} pairs)")
         if v["piercings"]:
@@ -411,7 +443,8 @@ def build_complex(fixed_pdb: Path, dlg_path: Path,
         status = ";".join(parts) if parts else "OK"
     return {"ok": True, "status": status, "energy": energy,
             "rank": rank, "n_runs": n_runs,
-            "reranked": bool(v["valid"] and rank > 0)}
+            "reranked": bool(v["valid"] and rank > 0),
+            "stereo_ok": not stereo_bad}
 
 
 # validate_complex() was removed: complex validity (clashes AND bonds threaded
@@ -602,6 +635,16 @@ def dock_ligand(entry: dict, conformations: list[dict],
     except Exception:
         pass
 
+    # Reference stereochemistry, written by prep_ligand. Absent for libraries
+    # prepped before it existed, in which case the pose simply goes unchecked.
+    chir_sig = None
+    try:
+        chir_path = pdbqt.parent / "chirality.json"
+        if chir_path.exists():
+            chir_sig = json.loads(chir_path.read_text())
+    except Exception:
+        pass
+
     # Build complex
     validation   = "no_complex"
     complex_path = None
@@ -613,7 +656,7 @@ def dock_ligand(entry: dict, conformations: list[dict],
         out_pdb = cplx_dir / f"complex_{name}.pdb"
         res = build_complex(best_fixed, final_dlg, out_pdb, name,
                             n_lig_atoms, best_flex, h_template,
-                            core_mask=best_core_mask)
+                            core_mask=best_core_mask, chir_sig=chir_sig)
         if res["ok"]:
             complex_path = str(out_pdb)
             validation   = res["status"]

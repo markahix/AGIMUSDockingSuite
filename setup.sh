@@ -12,6 +12,7 @@
 #   --cuda-arch N   CUDA compute capability (default: 86 for RTX 3080/3080 Ti)
 #   --no-gpu        Skip docking engine build (no GPU available)
 #   --skip-build    Skip Docker builds (images already present)
+#   --skip-tests    Build without running the test suites first
 # ══════════════════════════════════════════════════════════════════════════════
 set -euo pipefail
 
@@ -22,6 +23,7 @@ DATA_DIR="$BASE_DIR/data"
 CUDA_ARCH=86
 BUILD_GPU=true
 SKIP_BUILD=false
+SKIP_TESTS=false
 
 # ── Parse arguments ───────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
@@ -29,6 +31,7 @@ while [[ $# -gt 0 ]]; do
         --cuda-arch) CUDA_ARCH="$2"; shift 2 ;;
         --no-gpu)    BUILD_GPU=false; shift ;;
         --skip-build) SKIP_BUILD=true; shift ;;
+        --skip-tests) SKIP_TESTS=true; shift ;;
         *) echo "Unknown option: $1"; exit 1 ;;
     esac
 done
@@ -50,6 +53,7 @@ echo "  Base dir:   $BASE_DIR"
 echo "  Data dir:   $DATA_DIR"
 echo "  CUDA arch:  $CUDA_ARCH"
 echo "  Build GPU:  $BUILD_GPU"
+echo "  Run tests:  $([ "$SKIP_TESTS" = true ] && echo false || echo true)"
 echo ""
 
 # These paths are derived from where setup.sh sits. Unpacking the suite in the
@@ -136,16 +140,33 @@ AUTODOCK_SUITE=$SCRIPT_DIR
 CONFEOF
 ok "config written: $CONF_FILE"
 
+# ── Tests ─────────────────────────────────────────────────────────────────────
+# Gate the build on the suites. Three bugs have reached built images and produced
+# results that were acted on — conformers written as mirror images, cofactor
+# records swept in with the ligand, and hydroxyl hydrogens at 180 degrees — and
+# each had a cheap test that would have caught it. Tests only exist as protection
+# if something makes them run. Skipped when there is nothing to protect
+# (--skip-build) or on an explicit --skip-tests.
+if ! $SKIP_BUILD && ! $SKIP_TESTS; then
+    hdr "Running tests before build"
+    if "$SCRIPT_DIR/run.sh" test; then
+        ok "tests passed"
+    else
+        echo ""
+        err "tests failed — refusing to build. Fix them, or re-run with --skip-tests."
+    fi
+fi
+
 # ── Docker images ─────────────────────────────────────────────────────────────
 hdr "Building Docker images"
 
 if ! $SKIP_BUILD; then
     # 1. Ligand library manager (CPU only — fast build)
-    echo "  Building markahix/ligand-library-manager:0.6 …"
-    docker build -t markahix/ligand-library-manager:0.6 \
+    echo "  Building markahix/ligand-library-manager:0.7 …"
+    docker build -t markahix/ligand-library-manager:0.7 \
         "$SCRIPT_DIR/ligand_library_manager" \
         || err "ligand-library-manager build failed"
-    ok "markahix/ligand-library-manager:0.6"
+    ok "markahix/ligand-library-manager:0.7"
 
     # 2. Receptor library manager (CPU — autogrid4)
     echo "  Building markahix/receptor-library-manager:0.4 …"
@@ -156,24 +177,24 @@ if ! $SKIP_BUILD; then
 
     # 3. Docking engine (GPU — longest build)
     if $BUILD_GPU; then
-        echo "  Building markahix/docking-engine:0.6 (CUDA_ARCH=$CUDA_ARCH) …"
+        echo "  Building markahix/docking-engine:0.7 (CUDA_ARCH=$CUDA_ARCH) …"
         echo "  This may take 10-20 minutes (compiling AutoDock-GPU from source)"
         docker build \
             --build-arg CUDA_ARCH="$CUDA_ARCH" \
-            -t markahix/docking-engine:0.6 \
+            -t markahix/docking-engine:0.7 \
             "$SCRIPT_DIR/docking_engine" \
             || err "docking-engine build failed"
-        ok "markahix/docking-engine:0.6 (sm_$CUDA_ARCH)"
+        ok "markahix/docking-engine:0.7 (sm_$CUDA_ARCH)"
     else
         warn "Skipping docking-engine (no GPU)"
     fi
 
     # 4. Web UI (lightweight — fast build)
-    echo "  Building markahix/autodock-webui:0.5 …"
-    docker build -t markahix/autodock-webui:0.5 \
+    echo "  Building markahix/autodock-webui:0.6 …"
+    docker build -t markahix/autodock-webui:0.6 \
         "$SCRIPT_DIR/webui" \
         || err "autodock-webui build failed"
-    ok "markahix/autodock-webui:0.5"
+    ok "markahix/autodock-webui:0.6"
 else
     warn "Skipping builds (--skip-build)"
 fi

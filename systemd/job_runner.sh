@@ -32,7 +32,13 @@ fi
 
 BASE_DIR="${AUTODOCK_BASE:-}"
 DATA_DIR="${AUTODOCK_DATA:-${BASE_DIR:+$BASE_DIR/data}}"
-JOBS_DIR="${DATA_DIR:-}/jobs"
+# The queue is overridable independently of the data root. Both runners on a
+# shared drive otherwise poll the same pending/ directory, and a job is claimed
+# by whichever grabs it first — so a host whose images are behind silently
+# consumes work and produces results from old code. Pointing one host at a
+# private queue isolates it without moving any data: every library, receptor and
+# job path stays absolute and unchanged. Unset, this is exactly $DATA_DIR/jobs.
+JOBS_DIR="${AUTODOCK_JOBS:-${DATA_DIR:-}/jobs}"
 LOG_DIR="${AUTODOCK_LOG_DIR:-/var/log/autodock}"
 
 if [ -z "${DATA_DIR:-}" ]; then
@@ -53,9 +59,9 @@ for _d in "$DATA_DIR/library" "$DATA_DIR/receptors" "$JOBS_DIR"; do
     fi
 done
 
-LIGAND_IMAGE="markahix/ligand-library-manager:0.6"
+LIGAND_IMAGE="markahix/ligand-library-manager:0.7"
 RECEPTOR_IMAGE="markahix/receptor-library-manager:0.4"
-DOCKING_IMAGE="markahix/docking-engine:0.6"
+DOCKING_IMAGE="markahix/docking-engine:0.7"
 
 USER_ARG="--user $(id -u):$(id -g)"
 

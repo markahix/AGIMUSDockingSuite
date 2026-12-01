@@ -36,6 +36,7 @@ import sys
 from pathlib import Path
 
 from library_state import LibraryState
+import chirality
 
 # ── VDW radii for clash detection ─────────────────────────────────────────────
 _VDW_RADII = {
@@ -483,10 +484,17 @@ def _nerf(a, b, c, bond_len, bond_angle, dihedral):
         n_vec = np.array([0.0, 0.0, 1.0])
     n_vec = n_vec / np.linalg.norm(n_vec)
     m     = np.cross(n_vec, bc_norm)
+    # The n_vec component is NEGATED so this placement inverts
+    # calc_dihedral_angle() exactly. With the positive sign the rebuilt dihedral
+    # came out as -dihedral, and since every torsion was negated the whole
+    # molecule was rebuilt as its own mirror image: bond lengths and angles
+    # perfect, every stereocentre inverted. Only conformer 1 escaped, because it
+    # is written from the input coordinates instead of being reconstructed.
+    # Guard: tests/test_conformer_chirality.py.
     d_loc = bond_len * np.array([
         -math.cos(bond_angle),
          math.sin(bond_angle) * math.cos(dihedral),
-         math.sin(bond_angle) * math.sin(dihedral),
+        -math.sin(bond_angle) * math.sin(dihedral),
     ])
     return c + d_loc[0]*bc_norm + d_loc[1]*m + d_loc[2]*n_vec
 
@@ -614,6 +622,17 @@ def generate_conformers(pdb_path: Path, atoms: list[dict],
     rot_indices = [idx for idx in order
                    if zmat.get(idx) and zmat[idx][3]]
 
+    # Reference handedness of the input, checked against every conformer below.
+    # Rotating a torsion cannot change it: a centre's three neighbours are all
+    # bonded to it, so their relative arrangement is fixed by bond angles. An
+    # inverted centre therefore means the rebuild is wrong, not that an unlucky
+    # geometry was sampled — which is why a mismatch aborts the ligand rather
+    # than quietly rejecting the candidate and sampling again.
+    anames   = [a["aname"] for a in atoms]
+    chir_sig = chirality.signature(anames, elems, coords, bonds)
+    chir_idx = chirality.compile_signature(chir_sig, anames)
+    n_chir   = len(chir_idx)
+
     conf_dir.mkdir(parents=True, exist_ok=True)
 
     def write_conf(positions, rank):
@@ -661,6 +680,13 @@ def generate_conformers(pdb_path: Path, atoms: list[dict],
                 override[idx] = current[idx] + random.uniform(-math.pi/3, math.pi/3)
 
         new_pos = reconstruct(override)
+
+        bad = chirality.verify_compiled(chir_idx, new_pos) if chir_idx else []
+        if bad:
+            return generated, ("CHIRALITY: rebuilt conformer is not the input "
+                               "molecule — "
+                               + chirality.describe([anames[i] for i in bad],
+                                                    n_chir))
 
         if _has_clash(new_pos, elems, excluded):
             n_clash += 1; continue
@@ -819,6 +845,21 @@ def process_ligand(pdb_path: Path, library_dir: Path,
         if not ok:
             raise ValueError("PDBQT generation failed")
 
+        # Reference stereochemistry, written next to the hydrogen template so
+        # later stages can assert against it — docking only places and rotates,
+        # so a docked pose must still match this.
+        try:
+            import json as _json
+            (comp_dir / "chirality.json").write_text(_json.dumps(
+                chirality.signature([a["aname"] for a in atoms],
+                                    [a["element"] for a in atoms],
+                                    [[a["x"], a["y"], a["z"]] for a in atoms],
+                                    bonds), indent=2))
+        except Exception as e:
+            print(f"  [WARN] {name}: chirality signature not written ({e}) — "
+                  f"docked poses from this ligand cannot be stereo-checked",
+                  flush=True)
+
         # Build and save hydrogen template for post-docking reconstruction.
         # Non-fatal, but never silent: with no template every complex built from
         # this ligand loses its hydrogens, and a bare `pass` hid that for a
@@ -850,6 +891,11 @@ def process_ligand(pdb_path: Path, library_dir: Path,
                           f"using flexible PDBQT docking")
                 use_flex_fallback = True
                 n_confs_gen       = 0
+            elif conf_err.startswith("CHIRALITY"):
+                # Not a sampling failure. The rebuild produced a different
+                # molecule, so every conformer it would write is suspect and the
+                # ligand must not enter the library looking healthy.
+                raise ValueError(conf_err)
             elif conf_err:
                 if verbose:
                     print(f"        [WARN] Conformers: {conf_err[:80]}")
