@@ -62,7 +62,14 @@ def add(name, elem, pos, parent=None):
     return i
 
 
-# backbone C0-C1-C2-C3, each carrying O/N/H substituents => stereocentres
+# Backbone C0-C1-C2-C3, every carbon tetravalent and every carbon a
+# stereocentre. The two interior carbons already have two chain neighbours, so
+# they take two substituents each; the two ends take three. Getting this wrong
+# is not a harmless test detail: an earlier version of this fixture gave the
+# interior carbons two chain neighbours plus O, N and H, making them
+# pentavalent, and find_centres accepted them because it only counted heavy
+# neighbours. It now requires a carbon with exactly four bonds, so an
+# impossible atom is rejected here as it would be in a real structure.
 prev = add("C0", "C", (0.0, 0.0, 0.0))
 chain = [prev]
 for k in range(1, 4):
@@ -70,9 +77,15 @@ for k in range(1, 4):
                + np.array([0.0, 1.2 * k, 0.0]), prev)
     chain.append(prev)
 for k, c in enumerate(chain):
+    interior = 0 < k < len(chain) - 1
     add(f"O{k}", "O", xyz[c] + 1.43 * TET[1], c)
     add(f"N{k}", "N", xyz[c] + 1.47 * TET[2], c)
-    add(f"H{k}", "H", xyz[c] + 1.09 * TET[3], c)
+    if not interior:
+        add(f"H{k}", "H", xyz[c] + 1.09 * TET[3], c)
+
+# Every carbon must now be tetravalent, or the fixture is not a molecule.
+for k, c in enumerate(chain):
+    assert len(bonds[c]) == 4, f"C{k} has {len(bonds[c])} bonds, expected 4"
 
 X = np.array(xyz)
 sig = ch.signature(anames, elems, X, bonds)

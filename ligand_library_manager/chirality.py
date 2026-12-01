@@ -58,24 +58,45 @@ def signed_volume(c, n1, n2, n3):
 
 def find_centres(elements, bonds):
     """
-    Locate atoms whose handedness is worth recording.
+    Locate the tetrahedral carbons whose handedness is worth recording.
 
     Input:  elements - per-atom element symbols, indexed as bonds is
             bonds    - adjacency list: bonds[i] is a list of atom indices
                        bonded to atom i
-    Output: list of (centre_index, (i, j, k)) where i,j,k are three heavy
+    Output: list of (centre_index, (i, j, k)) where i, j, k are three heavy
             neighbours of the centre, in ascending index order
-    Behaviour: any atom with three or more heavy neighbours qualifies — that
-               includes genuine stereocentres (three heavy plus a hydrogen) and
-               quaternary atoms, both of which a reflection inverts. Hydrogens
-               are excluded as neighbours because they are reconstructed
-               downstream and are not present in every representation. The
-               neighbour triple is taken in ascending index order so the sign is
-               reproducible rather than dependent on adjacency ordering.
+
+    A centre must be a carbon, carry exactly four bonds, and have at least
+    three heavy neighbours. That is the sp3 tetrahedral carbon: the only atom
+    here whose handedness is both well defined and preserved by every operation
+    the pipeline performs. Hydrogens are excluded as reference neighbours
+    because they are stripped and reconstructed downstream and are not present
+    in every representation, so a carbon may carry at most one of them.
+
+    Three kinds of atom were previously admitted and are now rejected:
+
+      - Non-carbons. Sulfamate sulfur (S bonded to N and three oxygens) was
+        counted as a centre, but three equivalent oxygens make it a symmetric
+        top rather than a stereocentre: exchanging two of them negates the
+        signed volume while leaving the molecule unchanged.
+      - Hydrogen. With the old flat-cutoff bond perception a hydrogen could
+        acquire three "heavy neighbours" and be recorded as a centre, which is
+        impossible for a real structure.
+      - Carbons with other than four bonds. An sp2 carbon has three, and its
+        signed volume is near zero and its sign meaningless.
+
+    No substituent-distinguishability (CIP) test is applied, so a carbon
+    bearing two identical heavy substituents is still admitted. That is
+    deliberate: the purpose here is to detect a reflection or a corrupted
+    rebuild, not to assign R/S. Any rigid local triple serves that purpose,
+    because a reflection negates all of them, and atom names are preserved
+    end to end so no relabelling can permute equivalent substituents.
     """
     out = []
     for i, nb in enumerate(bonds):
-        heavy = sorted(j for j in nb if elements[j] != "H")
+        if elements[i].upper() != "C" or len(nb) != 4:
+            continue
+        heavy = sorted(j for j in nb if elements[j].upper() != "H")
         if len(heavy) >= 3:
             out.append((i, tuple(heavy[:3])))
     return out

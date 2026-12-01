@@ -110,21 +110,77 @@ def parse_atoms(pdb_path: Path) -> list[dict]:
     return atoms
 
 
+# Covalent radii in angstroms, Cordero et al., Dalton Trans., 2008, 2832-2838.
+COVALENT_RADII = {
+    "H":  0.31, "B":  0.84, "C":  0.76, "N":  0.71, "O":  0.66, "F":  0.57,
+    "SI": 1.11, "P":  1.07, "S":  1.05, "CL": 1.02, "SE": 1.20, "BR": 1.20,
+    "I":  1.39,
+}
+_DEFAULT_RADIUS = 0.77          # unknown element: treat as carbon
+
+# Two atoms are bonded when their separation is within this fraction of the sum
+# of their covalent radii. Measured on the ligand library: the perceived bond
+# set is identical for every tolerance from 0.08 to 0.40, the first spurious
+# bond appears at 0.45, and real C-C single bonds at 1.57 A start being dropped
+# below 0.05. 0.15 sits in the middle of that plateau with roughly 2x margin
+# below and 3x above, and matches the usual 1.15 * (r1 + r2) convention.
+BOND_TOLERANCE = 0.15
+
+
 def build_bonds(atoms: list[dict]) -> list[list[int]]:
-    """Build adjacency list from proximity (< 2.0 Å)."""
+    """
+    Build the molecular adjacency list from geometry.
+
+    Input:  atoms -- parsed atom dicts carrying "x", "y", "z" and "element"
+    Output: adjacency list; bonds[i] holds the indices bonded to atom i, each
+            bond recorded on both atoms
+
+    Two atoms are bonded when their separation is at most
+    (1 + BOND_TOLERANCE) * (r_i + r_j) for covalent radii r. A hydrogen is then
+    reduced to its single nearest partner, since a hydrogen has exactly one
+    bond and any second candidate is a contact rather than a bond.
+
+    This replaces a flat 2.0 A cutoff applied to every pair regardless of
+    element. That cutoff sat above several non-bonded distances that occur in
+    every one of these molecules -- intramolecular O-H...O hydrogen bonds near
+    1.6-2.0 A, geminal H...H contacts near 1.75 A, and 1,3 H...C contacts near
+    1.9 A -- so it fused them into the graph. In Ligand_A1 that produced 18
+    spurious bonds and left 25 of 102 atoms over-valent, including carbons with
+    five neighbours. The false bonds closed false rings, and because ring bonds
+    are excluded from rotation the molecule was perceived as having 3 rotatable
+    bonds instead of 19. Every PDBQT built before this fix therefore carried a
+    near-rigid torsion tree. Guard: tests/test_bond_perception.py.
+    """
     import numpy as np
+
     n      = len(atoms)
-    coords = [[a["x"], a["y"], a["z"]] for a in atoms]
-    bonds  = [[] for _ in range(n)]
+    coords = np.array([[a["x"], a["y"], a["z"]] for a in atoms], dtype=float)
+    elems  = [a["element"].upper() for a in atoms]
+    radii  = np.array([COVALENT_RADII.get(e, _DEFAULT_RADIUS) for e in elems])
+
+    # Pairwise distances and the per-pair bonding limit.
+    delta  = coords[:, None, :] - coords[None, :, :]
+    dist   = np.sqrt((delta * delta).sum(axis=-1))
+    limit  = (radii[:, None] + radii[None, :]) * (1.0 + BOND_TOLERANCE)
+    close  = (dist < limit) & (dist > 0.1)      # 0.1 guards coincident atoms
+
+    bonds: list[list[int]] = [[] for _ in range(n)]
     for i in range(n):
-        xi, yi, zi = coords[i]
-        for j in range(i+1, n):
-            dx = xi - coords[j][0]
-            dy = yi - coords[j][1]
-            dz = zi - coords[j][2]
-            if dx*dx + dy*dy + dz*dz < 4.0:  # 2.0² = 4.0
+        for j in range(i + 1, n):
+            if close[i, j]:
                 bonds[i].append(j)
                 bonds[j].append(i)
+
+    # A hydrogen has one bond. Keep the nearest candidate and drop the rest,
+    # which are hydrogen bonds or close contacts rather than covalent bonds.
+    for i in range(n):
+        if elems[i] == "H" and len(bonds[i]) > 1:
+            keep = min(bonds[i], key=lambda j: dist[i, j])
+            for j in list(bonds[i]):
+                if j != keep:
+                    bonds[i].remove(j)
+                    bonds[j].remove(i)
+
     return bonds
 
 
