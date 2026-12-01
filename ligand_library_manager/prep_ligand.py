@@ -519,6 +519,39 @@ def default_conformer_count(n_heavy: int) -> int:
     return 200
 
 
+def clear_conformers(conf_dir: Path) -> list[tuple[str, str]]:
+    """
+    Delete every conf_*.pdbqt in conf_dir, leaving the directory itself and any
+    other file in it alone.
+
+    Input:
+        conf_dir -- the ligand's conformers directory. It need not exist.
+
+    Output:
+        A list of (filename, error-message) pairs for the files that could not
+        be removed. Empty on success, and empty when the directory is absent.
+
+    Why this exists: generate_conformers only mkdir()s conf_dir and writes
+    conf_0001.. over whatever is already there, and prune_conformers then globs
+    conf_*.pdbqt to pick a diverse subset. A re-prep that yields fewer
+    conformers than the run before it therefore leaves the tail of the old set
+    on disk, and the pruner treats those stale files as candidates and can keep
+    them. The rigid-molecule and FALLBACK paths never touch the directory at
+    all. Without this the library could mix geometries produced by two
+    different code versions -- which is how the 0.6 mirrored conformers would
+    have survived the 0.7 force-all.
+    """
+    failures: list[tuple[str, str]] = []
+    if not conf_dir.is_dir():
+        return failures
+    for stale in sorted(conf_dir.glob("conf_*.pdbqt")):
+        try:
+            stale.unlink()
+        except OSError as e:
+            failures.append((stale.name, str(e)))
+    return failures
+
+
 def generate_conformers(pdb_path: Path, atoms: list[dict],
                         bonds: list[list[int]],
                         aromaticity: dict[int, bool],
@@ -879,6 +912,12 @@ def process_ligand(pdb_path: Path, library_dir: Path,
         conf_dir        = comp_dir / "conformers"
         n_confs_gen     = 0
         use_flex_fallback = False
+
+        # A re-prep must not inherit conformers from the run before it.
+        for stale_name, stale_err in clear_conformers(conf_dir):
+            print(f"  [WARN] {name}: could not remove stale conformer "
+                  f"{stale_name} ({stale_err}) — it may be mixed into the "
+                  f"new conformer set", flush=True)
 
         if n_target > 0:
             n_confs_gen, conf_err = generate_conformers(

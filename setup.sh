@@ -162,11 +162,11 @@ hdr "Building Docker images"
 
 if ! $SKIP_BUILD; then
     # 1. Ligand library manager (CPU only — fast build)
-    echo "  Building markahix/ligand-library-manager:0.7 …"
-    docker build -t markahix/ligand-library-manager:0.7 \
+    echo "  Building markahix/ligand-library-manager:0.8 …"
+    docker build -t markahix/ligand-library-manager:0.8 \
         "$SCRIPT_DIR/ligand_library_manager" \
         || err "ligand-library-manager build failed"
-    ok "markahix/ligand-library-manager:0.7"
+    ok "markahix/ligand-library-manager:0.8"
 
     # 2. Receptor library manager (CPU — autogrid4)
     echo "  Building markahix/receptor-library-manager:0.4 …"

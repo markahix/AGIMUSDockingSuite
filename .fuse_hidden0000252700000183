@@ -5,7 +5,7 @@
 #
 # Usage: ./run.sh <command> [options]
 # Commands: status | ui | watch-ligands | watch-receptors |
-#           prep-ligands | prep-receptor | dock | queue | logs | stop | help
+#           prep-ligands | prep-receptor | dock | queue | test | logs | stop | help
 # ══════════════════════════════════════════════════════════════════════════════
 set -euo pipefail
 
@@ -49,9 +49,9 @@ RECEPTORS_DIR="$DATA_DIR/receptors"
 # job path stays absolute and unchanged. Unset, this is exactly $DATA_DIR/jobs.
 JOBS_DIR="${AUTODOCK_JOBS:-$DATA_DIR/jobs}"
 
-LIGAND_IMAGE="markahix/ligand-library-manager:0.6"
+LIGAND_IMAGE="markahix/ligand-library-manager:0.7"
 RECEPTOR_IMAGE="markahix/receptor-library-manager:0.4"
-DOCKING_IMAGE="markahix/docking-engine:0.6"
+DOCKING_IMAGE="markahix/docking-engine:0.7"
 WEBUI_IMAGE="markahix/autodock-webui:0.6"
 
 USER_ARG="--user $(id -u):$(id -g)"
@@ -447,6 +447,68 @@ cmd_stop() {
     done
 }
 
+# ── test ───────────────────────────────────────────────────────────────────────
+# Runs every suite under */tests/. These are plain numpy + stdlib and each one
+# resolves its module relative to its own __file__, so they need neither Docker
+# nor a configured data tree — which is the point: they must be runnable before
+# a build and on a fresh checkout. Dispatch therefore calls this ahead of
+# validate_paths, and SCRIPT_DIR is used rather than SUITE_DIR so that what gets
+# tested is this checkout, not whatever the config file points at.
+#
+# Exits non-zero if any suite fails, so setup.sh can gate builds on it.
+cmd_test() {
+    local filter="${1:-}"
+    local -a suites=()
+    local f
+    for f in "$SCRIPT_DIR"/*/tests/test_*.py; do
+        [ -e "$f" ] || continue
+        [ -n "$filter" ] && [[ "$f" != *"$filter"* ]] && continue
+        suites+=("$f")
+    done
+
+    if [ ${#suites[@]} -eq 0 ]; then
+        echo -e "${RED}✗${NC} no test suites found${filter:+ matching '$filter'}"
+        return 1
+    fi
+    if ! command -v python3 &>/dev/null; then
+        echo -e "${RED}✗${NC} python3 not found on PATH"
+        return 1
+    fi
+
+    hdr "Running ${#suites[@]} test suite(s)"
+    local passed=0 failed=0 out rc name
+    local -a failures=()
+    for f in "${suites[@]}"; do
+        name="$(basename "$(dirname "$(dirname "$f")")")/$(basename "$f")"
+        set +e
+        out="$(cd "$(dirname "$f")" && python3 -I "$(basename "$f")" 2>&1)"
+        rc=$?
+        set -e
+        if [ $rc -eq 0 ]; then
+            ok "$name"
+            passed=$((passed+1))
+        else
+            echo -e "${RED}✗${NC} $name"
+            echo "$out" | grep -E "^\s*\[FAIL\]|FAILED|Error|error:" | head -8 | sed 's/^/      /'
+            if echo "$out" | grep -q "ModuleNotFoundError"; then
+                echo -e "      ${YELLOW}!${NC} missing python dependency on this host, not necessarily a code failure"
+            fi
+            failures+=("$name")
+            failed=$((failed+1))
+        fi
+    done
+
+    echo ""
+    if [ $failed -eq 0 ]; then
+        ok "all $passed suite(s) passed"
+        return 0
+    fi
+    echo -e "${RED}✗${NC} $failed of $((passed+failed)) suite(s) failed:"
+    for name in "${failures[@]}"; do echo "      $name"; done
+    echo "  Re-run one with: ./run.sh test <substring>"
+    return 1
+}
+
 # ── help ───────────────────────────────────────────────────────────────────────
 cmd_help() {
     cat << 'EOF'
@@ -467,6 +529,7 @@ COMMANDS:
     --no-conformers         Use flex PDBQT only
   queue                     Show job queue
   doctor                    Verify installation (paths, images, runner, mounts)
+  test [substring]          Run the test suites (no Docker or data tree needed)
   logs <service>            Tail logs (runner|ui|ligands|receptors)
   stop                      Stop running containers
   help                      This message
@@ -481,6 +544,7 @@ EOF
 CMD="${1:-help}"; shift || true
 case "$CMD" in
     doctor)          cmd_doctor "$@"; exit 0 ;;
+    test)            cmd_test "$@"; exit $? ;;
     help|--help|-h)  cmd_help; exit 0 ;;
 esac
 
