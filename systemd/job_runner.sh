@@ -59,9 +59,9 @@ for _d in "$DATA_DIR/library" "$DATA_DIR/receptors" "$JOBS_DIR"; do
     fi
 done
 
-LIGAND_IMAGE="markahix/ligand-library-manager:0.9"
-RECEPTOR_IMAGE="markahix/receptor-library-manager:0.4"
-DOCKING_IMAGE="markahix/docking-engine:0.9"
+LIGAND_IMAGE="markahix/ligand-library-manager:1.0"
+RECEPTOR_IMAGE="markahix/receptor-library-manager:1.0"
+DOCKING_IMAGE="markahix/docking-engine:1.0"
 
 USER_ARG="--user $(id -u):$(id -g)"
 
@@ -197,8 +197,15 @@ if c:
     log "Starting dock: $job_id"
     log "  Receptor: $receptor_dir"
 
+    # Pass the machine name and the image tag into the container so the
+    # per-attempt provenance record names them. Inside the container
+    # gethostname() is the container ID, which names no machine; and the two
+    # GPU hosts share one queue, so "which host, on which image" is exactly
+    # the question an attempt record has to be able to answer.
     docker run --rm --gpus all $USER_ARG \
         --network none \
+        -e AUTODOCK_HOST="$(hostname)" \
+        -e AUTODOCK_DOCKING_IMAGE="$DOCKING_IMAGE" \
         -v "$receptor_dir":"$receptor_dir" \
         -v "$library_dir":"$library_dir" \
         "$DOCKING_IMAGE" dock_batch.py \

@@ -120,6 +120,56 @@ def test_cached_receptor_cut_changes_nothing():
           "engaged fraction is identical with a cached cut")
 
 
+def test_reported_median_is_never_a_junk_number():
+    """
+    receptor_median used to come back nan whenever a cut was supplied, which
+    reads as a measurement that failed rather than one that was never taken.
+    A bare cut carries no median, so the honest answer is None; the stats
+    mapping carries one, so the honest answer is the number.
+    """
+    rec = ball()
+    lig = cluster((0.5, 0.5, 0.5))
+    full = cv.burial_engagement(lig, rec)
+
+    bare = cv.burial_engagement(lig, rec,
+                                receptor_cut=cv.receptor_burial_cut(rec))
+    check(bare["receptor_median"] is None,
+          "a bare cut reports receptor_median None, not nan")
+
+    stats = cv.receptor_burial_stats(rec)
+    check(stats["receptor_cut"] == full["receptor_cut"],
+          f"stats cut matches the inline cut ({stats['receptor_cut']:.0f})")
+    check(stats["receptor_median"] == full["receptor_median"],
+          f"stats median matches the inline median "
+          f"({stats['receptor_median']:.0f})")
+
+    cached = cv.burial_engagement(lig, rec, receptor_cut=stats)
+    check(cached["receptor_median"] == full["receptor_median"],
+          "a cached stats mapping reports the real median")
+    check(cached["engaged_fraction"] == full["engaged_fraction"],
+          "and gives the same engaged fraction as the uncached call")
+
+    for label, d in (("uncached", full), ("bare cut", bare),
+                     ("cached stats", cached)):
+        m = d["receptor_median"]
+        check(m is None or m == m,     # nan is the only value unequal to itself
+              f"{label} does not report nan for receptor_median")
+
+
+def test_validate_accepts_cached_stats():
+    """validate() must take the stats mapping, not only a bare float."""
+    rec = ball()
+    lig = cluster((0.5, 0.5, 0.5))
+    stats = cv.receptor_burial_stats(rec)
+    plain = cv.validate(lig, rec, core_mask=None)
+    cached = cv.validate(lig, rec, core_mask=None, receptor_cut=stats)
+    check(cached["engaged_fraction"] == plain["engaged_fraction"],
+          "validate gives the same engaged fraction with cached stats")
+    check(cached["burial"]["receptor_median"] ==
+          plain["burial"]["receptor_median"],
+          "and still reports the receptor median")
+
+
 def test_scale_invariance():
     """
     Calibrating against the receptor means a bigger protein alone must not
@@ -172,6 +222,8 @@ def main():
                test_cell_list_equals_brute_force,
                test_cell_list_handles_atoms_outside_the_receptor_box,
                test_cached_receptor_cut_changes_nothing,
+               test_reported_median_is_never_a_junk_number,
+               test_validate_accepts_cached_stats,
                test_scale_invariance,
                test_empty_inputs_do_not_raise,
                test_hydrogens_are_ignored,

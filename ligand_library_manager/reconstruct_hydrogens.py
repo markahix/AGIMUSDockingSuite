@@ -638,10 +638,20 @@ def reconstruct_complex_hydrogens(complex_pdb: Path,
 
     want = tuple(ligand_key) if ligand_key is not None else None
 
-    order, groups, lig_lines = [], {}, []
+    order, groups, lig_lines, header = [], {}, [], []
+    seen_atom = False
     for line in Path(complex_pdb).read_text().splitlines(keepends=True):
         if not line.startswith(("ATOM", "HETATM")):
+            # Header records are carried through rather than dropped. This
+            # rewriter emits a whole new file from the records it recognises,
+            # so anything it does not recognise used to disappear silently --
+            # which would have deleted the clash REMARKs build_complex writes,
+            # with nothing to show that it had happened.
+            if not seen_atom and line.startswith(("REMARK", "HEADER", "TITLE",
+                                                  "COMPND", "CRYST1")):
+                header.append(line)
             continue
+        seen_atom = True
         key = _key(line)
         if (want is not None and key == want) or \
            (want is None and line.startswith("HETATM")):
@@ -713,4 +723,4 @@ def reconstruct_complex_hydrogens(complex_pdb: Path,
                                  lig_chain, lig_seq, p, "H"))
 
     out.append("END\n")
-    Path(complex_pdb).write_text("".join(out))
+    Path(complex_pdb).write_text("".join(header) + "".join(out))

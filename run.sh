@@ -49,10 +49,10 @@ RECEPTORS_DIR="$DATA_DIR/receptors"
 # job path stays absolute and unchanged. Unset, this is exactly $DATA_DIR/jobs.
 JOBS_DIR="${AUTODOCK_JOBS:-$DATA_DIR/jobs}"
 
-LIGAND_IMAGE="markahix/ligand-library-manager:0.9"
-RECEPTOR_IMAGE="markahix/receptor-library-manager:0.4"
-DOCKING_IMAGE="markahix/docking-engine:0.9"
-WEBUI_IMAGE="markahix/autodock-webui:0.7"
+LIGAND_IMAGE="markahix/ligand-library-manager:1.0"
+RECEPTOR_IMAGE="markahix/receptor-library-manager:1.0"
+DOCKING_IMAGE="markahix/docking-engine:1.0"
+WEBUI_IMAGE="markahix/autodock-webui:1.0"
 
 USER_ARG="--user $(id -u):$(id -g)"
 

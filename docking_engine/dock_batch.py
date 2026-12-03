@@ -352,12 +352,11 @@ def build_complex(fixed_pdb: Path, dlg_path: Path,
         out.append("END\n")
         return out
 
-    def _verdict(lines):
-        """complex_validity verdict for assembled lines. The ligand is whatever
-        carries the stamped (resname, chain, resSeq); every other record,
-        protein ATOM and cofactor HETATM alike, is receptor — so a pose driven
-        into a cofactor is counted as the clash it is. One clash/pierce metric
-        for the whole pipeline."""
+    def _split(lines):
+        """Sort assembled lines into (receptor, ligand) atom records. The
+        ligand is whatever carries the stamped (resname, chain, resSeq); every
+        other record, protein ATOM and cofactor HETATM alike, is receptor — so
+        a pose driven into a cofactor is counted as the clash it is."""
         want = (lig_res.strip(), _LIG_CHAIN, _LIG_RESSEQ)
         rec_r, lig_r = [], []
         for ln in lines:
@@ -368,6 +367,12 @@ def build_complex(fixed_pdb: Path, dlg_path: Path,
                 continue
             key = (ln[17:20].strip(), ln[21], ln[22:26].strip())
             (lig_r if key == want else rec_r).append(a)
+        return rec_r, lig_r
+
+    def _verdict(lines):
+        """complex_validity verdict for assembled lines. One clash/pierce
+        metric for the whole pipeline."""
+        rec_r, lig_r = _split(lines)
         return cv.validate(lig_r, rec_r, clash_max=0, core_mask=core_mask)
 
     # Walk the GA runs best-energy first and keep the first physically valid
@@ -416,6 +421,11 @@ def build_complex(fixed_pdb: Path, dlg_path: Path,
             print(f"\n  [WARN] {name}: "
                   f"{chirality.describe(stereo_bad, n_c)} — the docked conformer "
                   f"is not the input molecule; re-prep this ligand", flush=True)
+
+    lines = _remark_block(name, energy, rank, n_runs, v, stereo_bad,
+                          _split(lines),
+                          n_centres=len(chir_sig.get("centres", []))
+                          if chir_sig else 0) + lines
 
     with open(out_pdb, "w") as f:
         f.writelines(lines)
@@ -570,6 +580,105 @@ def pose_rmsd(pdb_a: Path, pdb_b: Path) -> float | None:
     return round((total / len(shared)) ** 0.5, 3)
 
 
+_REMARK_MAX_CLASHES = 40
+
+
+def _remark_block(name, energy, rank, n_runs, verdict, stereo_bad, split,
+                  n_centres: int = 0,
+                  max_clashes: int = _REMARK_MAX_CLASHES):
+    """
+    The REMARK header written at the top of a complex PDB.
+
+    Input:  name       - ligand name
+            energy     - AutoDock energy of the pose kept
+            rank       - its index in the best-energy-first walk (0 = best)
+            n_runs     - how many GA runs were available
+            verdict    - the complex_validity.validate dict for this pose
+            stereo_bad - inverted stereocentre names, from chirality.verify
+            split      - (receptor, ligand) atom records for this pose
+            n_centres  - centres in the signature, for the stereo summary
+            max_clashes- most clash lines to write before truncating
+    Output: list of REMARK lines, each newline-terminated
+
+    The `validation` column says CLASH(3 pairs) and stops there, which is
+    enough to know a pose is imperfect and not enough to decide anything. One
+    hydroxyl 0.05 A inside a backbone carbonyl's cutoff and a scaffold driven
+    1.2 A through a sidechain both read as CLASH, and they want opposite
+    decisions about whether the run is worth repeating. Writing the pairs into
+    the file the person opens puts the answer where the question gets asked,
+    rather than requiring a separate tool over a 600 KB complex.
+
+    Ring piercings are listed on the same principle: `PIERCE(2)` names a
+    topological impossibility without saying which bond went through which
+    ring, and that is the one failure mode a viewer makes obvious once you
+    know where to look.
+    """
+    rec_r, lig_r = split
+    out = [f"REMARK   DockingSuite complex: {name}\n",
+           f"REMARK   AutoDock energy {energy:.3f} kcal/mol"
+           f"  (GA run {rank + 1} of {n_runs}, best-energy-first)\n",
+           f"REMARK   validity: {'PASS' if verdict['valid'] else 'FAIL'}"
+           f"   clashes {verdict['clashes']}"
+           f"   piercings {len(verdict['piercings'])}"
+           f"   core {verdict['core_fraction']:.3f}"
+           f"   engaged {verdict['engaged_fraction']:.3f}\n"]
+
+    pairs = cv.clash_pairs(lig_r, rec_r)
+    if pairs:
+        out.append(f"REMARK   {len(pairs)} clashing heavy-atom pair(s) at "
+                   f"{cv._CLASH_SCALE:.2f} x vdW sum, worst overlap first:\n")
+        out.append("REMARK     ligand atom   receptor atom           "
+                   "dist   limit  overlap\n")
+        for p in pairs[:max_clashes]:
+            lig_tag = f"{p['lig_name']:<4s} {p['lig_ad4']:<2s}"
+            rec_tag = (f"{p['rec_resname']:>3s} {p['rec_chain'] or '-'}"
+                       f"{p['rec_resid']:<5s} {p['rec_name']:<4s}")
+            out.append(f"REMARK     {lig_tag:<13s} {rec_tag:<22s} "
+                       f"{p['distance']:5.2f}  {p['threshold']:5.2f}  "
+                       f"{p['overlap']:6.2f}\n")
+        if len(pairs) > max_clashes:
+            out.append(f"REMARK     ... and {len(pairs) - max_clashes} more\n")
+    else:
+        out.append("REMARK   no clashing heavy-atom pairs\n")
+
+    for p in verdict["piercings"]:
+        bond = p.get("bond", ("?", "?"))
+        out.append(f"REMARK   ring piercing: bond {bond[0]}-{bond[1]} through "
+                   f"ring {p.get('ring', '?')} "
+                   f"(in-plane {p.get('distance', float('nan')):.2f} A)\n")
+
+    if stereo_bad:
+        # chirality.describe is the one formatter for this, so the REMARK and
+        # the console warning cannot word the same finding differently.
+        out.append(f"REMARK   STEREO: "
+                   f"{chirality.describe(stereo_bad, n_centres)}\n")
+        out.append("REMARK   an inverted centre means the conformer handed to "
+                   "AutoDock was not the input molecule; re-prep the ligand\n")
+    return out
+
+
+def _attempt_host() -> str:
+    """
+    The machine this attempt ran on, not the container it ran inside.
+
+    Input:  none; reads AUTODOCK_HOST from the environment
+    Output: the host name the runner stamped, else socket.gethostname()
+
+    dock_batch runs inside a container, where socket.gethostname() returns the
+    container ID -- a value that changes every run and names no machine. The
+    attempt log is the per-run provenance record, and the question it most
+    often has to answer on this project is "which host ran this, and on which
+    image", because the two GPU hosts share one queue and a host left on an
+    old tag consumes work silently. A container ID answers neither. The runner
+    already resolves the real host name to stamp the job JSON, so it passes
+    the same value in as AUTODOCK_HOST alongside AUTODOCK_DOCKING_IMAGE.
+
+    The fallback keeps this usable when dock_batch is run directly on a host
+    rather than through the runner, where gethostname() is the right answer.
+    """
+    return os.environ.get("AUTODOCK_HOST") or socket.gethostname()
+
+
 def record_attempt(results_dir: Path, row: dict, previous_complex: Path | None):
     """
     Append one docking attempt to the ligand's append-only attempt log.
@@ -613,7 +722,7 @@ def record_attempt(results_dir: Path, row: dict, previous_complex: Path | None):
         "n_receptor_models":   row.get("n_receptor_models", ""),
         "n_ligand_conformers": row.get("n_ligand_conformers", ""),
         "complex":             str(kept) if kept else "",
-        "host":                socket.gethostname(),
+        "host":                _attempt_host(),
         "image":               os.environ.get("AUTODOCK_DOCKING_IMAGE", ""),
         "rmsd_to_previous":    (pose_rmsd(live, previous_complex)
                                 if previous_complex and live.exists() else None),

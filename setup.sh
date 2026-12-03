@@ -162,39 +162,39 @@ hdr "Building Docker images"
 
 if ! $SKIP_BUILD; then
     # 1. Ligand library manager (CPU only — fast build)
-    echo "  Building markahix/ligand-library-manager:0.9 …"
-    docker build -t markahix/ligand-library-manager:0.9 \
+    echo "  Building markahix/ligand-library-manager:1.0 …"
+    docker build -t markahix/ligand-library-manager:1.0 \
         "$SCRIPT_DIR/ligand_library_manager" \
         || err "ligand-library-manager build failed"
-    ok "markahix/ligand-library-manager:0.9"
+    ok "markahix/ligand-library-manager:1.0"
 
     # 2. Receptor library manager (CPU — autogrid4)
-    echo "  Building markahix/receptor-library-manager:0.4 …"
-    docker build -t markahix/receptor-library-manager:0.4 \
+    echo "  Building markahix/receptor-library-manager:1.0 …"
+    docker build -t markahix/receptor-library-manager:1.0 \
         "$SCRIPT_DIR/receptor_library_manager" \
         || err "receptor-library-manager build failed"
-    ok "markahix/receptor-library-manager:0.4"
+    ok "markahix/receptor-library-manager:1.0"
 
     # 3. Docking engine (GPU — longest build)
     if $BUILD_GPU; then
-        echo "  Building markahix/docking-engine:0.9 (CUDA_ARCH=$CUDA_ARCH) …"
+        echo "  Building markahix/docking-engine:1.0 (CUDA_ARCH=$CUDA_ARCH) …"
         echo "  This may take 10-20 minutes (compiling AutoDock-GPU from source)"
         docker build \
             --build-arg CUDA_ARCH="$CUDA_ARCH" \
-            -t markahix/docking-engine:0.9 \
+            -t markahix/docking-engine:1.0 \
             "$SCRIPT_DIR/docking_engine" \
             || err "docking-engine build failed"
-        ok "markahix/docking-engine:0.9 (sm_$CUDA_ARCH)"
+        ok "markahix/docking-engine:1.0 (sm_$CUDA_ARCH)"
     else
         warn "Skipping docking-engine (no GPU)"
     fi
 
     # 4. Web UI (lightweight — fast build)
-    echo "  Building markahix/autodock-webui:0.7 …"
-    docker build -t markahix/autodock-webui:0.7 \
+    echo "  Building markahix/autodock-webui:1.0 …"
+    docker build -t markahix/autodock-webui:1.0 \
         "$SCRIPT_DIR/webui" \
         || err "autodock-webui build failed"
-    ok "markahix/autodock-webui:0.7"
+    ok "markahix/autodock-webui:1.0"
 else
     warn "Skipping builds (--skip-build)"
 fi

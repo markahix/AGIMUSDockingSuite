@@ -126,8 +126,9 @@ def run_case(mutate=None):
         if mutate:
             atoms = mutate(atoms)
         write_complex(td / "cx.pdb", atoms)
-        n, rep = ac.audit(td / "cx.pdb", td / "src.pdb", td / "chirality.json",
-                          "LIG", "A", "999", verbose=False)
+        n, _, rep = ac.audit(td / "cx.pdb", td / "src.pdb",
+                             td / "chirality.json",
+                             "LIG", "A", "999", verbose=False)
     return n, rep, vol
 
 
@@ -212,11 +213,105 @@ def test_missing_ligand_is_reported_not_crashed():
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
         write_complex(td / "cx.pdb", [])
-        n, rep = ac.audit(td / "cx.pdb", None, None, "LIG", "A", "999",
-                          verbose=False)
+        n, _, rep = ac.audit(td / "cx.pdb", None, None, "LIG", "A", "999",
+                             verbose=False)
     check(n > 0, "a complex with no ligand records is a failure, not a crash")
     check(any("no ligand records" in line for line in rep),
           "the message says the ligand is missing")
+
+
+def test_attempt_filenames_resolve_to_their_ligand():
+    """
+    dock_batch writes archived and per-attempt complexes with a
+    _YYYYMMDD_HHMMSS suffix. Those used to resolve to a library directory
+    that does not exist, so the two strongest checks silently did not run.
+    """
+    live = ac.candidate_names("complex_Ligand_A1")
+    check(live[0] == "Ligand_A1", f"a live complex resolves ({live[0]})")
+
+    att = ac.candidate_names("complex_Ligand_A1_20261202_161106")
+    check("Ligand_A1" in att,
+          f"an attempt complex resolves to its ligand ({att})")
+    check(att[0] == "Ligand_A1_20261202_161106",
+          "the literal name is tried first, so a real name is never mangled")
+
+    with tempfile.TemporaryDirectory() as td:
+        lib = Path(td) / "library"
+        (lib / "Ligand_A1").mkdir(parents=True)
+        (lib / "Ligand_A1" / "chirality.json").write_text("{}")
+        found, nm = ac.resolve_reference(lib, att,
+                                         lambda r, n: r / n / "chirality.json")
+        check(found is not None and nm == "Ligand_A1",
+              "the attempt filename finds the real chirality.json")
+
+        # A ligand whose own name ends in a timestamp-shaped run must win
+        # over the stripped form.
+        odd = "Ligand_X_20261202_161106"
+        (lib / odd).mkdir()
+        (lib / odd / "chirality.json").write_text("{}")
+        found, nm = ac.resolve_reference(
+            lib, ac.candidate_names(f"complex_{odd}"),
+            lambda r, n: r / n / "chirality.json")
+        check(nm == odd, f"the literal directory wins when it exists ({nm})")
+
+
+def test_a_check_that_cannot_run_is_not_a_pass():
+    """
+    The regression that prompted this: with no chirality.json and no source,
+    the tool printed 'not checked' and summarised 'All checks passed'.
+    """
+    clean = ligand_atoms()
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        atoms = [(nm, el, np.array(x, float)) for nm, el, x in clean]
+        write_complex(td / "cx.pdb", atoms)
+
+        n, ns, rep = ac.audit(td / "cx.pdb", None, None, "LIG", "A", "999",
+                              verbose=False)
+        check(n == 0, "a clean ligand still reports no problems")
+        check(ns == 2, f"both unrunnable checks are counted as skipped ({ns})")
+        check(not any(" ok  " in ln and "stereochemistry" in ln for ln in rep),
+              "stereochemistry is not reported ok when it did not run")
+        check(any("SKIP" in ln and "stereochemistry" in ln for ln in rep),
+              "it is reported SKIP")
+
+        # Requested but unresolvable is stronger than skipped: it is a FAIL.
+        n2, ns2, rep2 = ac.audit(
+            td / "cx.pdb", None, None, "LIG", "A", "999", verbose=False,
+            unresolved=[("stereochemistry", "no chirality.json for Ligand_Q")])
+        check(n2 == 1, f"an unresolved requested reference is a failure ({n2})")
+        check(any("FAIL" in ln and "stereochemistry" in ln for ln in rep2),
+              "and says which check could not run")
+
+        # --strict promotes every skip.
+        n3, ns3, _ = ac.audit(td / "cx.pdb", None, None, "LIG", "A", "999",
+                              verbose=False, strict=True)
+        check(n3 == 2 and ns3 == 0,
+              f"--strict turns both skips into failures ({n3}/{ns3})")
+
+
+def test_summary_never_claims_a_clean_run_over_a_skip():
+    """The exit-level wording, not just the per-section line."""
+    import io, contextlib
+    clean = ligand_atoms()
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        atoms = [(nm, el, np.array(x, float)) for nm, el, x in clean]
+        write_complex(td / "cx.pdb", atoms)
+        argv = sys.argv
+        sys.argv = ["audit_complex.py", str(td / "cx.pdb")]
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                rc = ac.main()
+        finally:
+            sys.argv = argv
+    out = buf.getvalue()
+    check(rc == 0, "a run with only skips still exits 0")
+    check("All checks passed" not in out,
+          "the summary does not say 'All checks passed' over a skipped check")
+    check("did not run" in out,
+          "the summary says checks did not run")
 
 
 def main():
@@ -226,7 +321,10 @@ def main():
                test_displaced_hydrogen_is_caught,
                test_linear_hydroxyl_is_caught,
                test_stretched_bond_is_caught,
-               test_missing_ligand_is_reported_not_crashed):
+               test_missing_ligand_is_reported_not_crashed,
+               test_attempt_filenames_resolve_to_their_ligand,
+               test_a_check_that_cannot_run_is_not_a_pass,
+               test_summary_never_claims_a_clean_run_over_a_skip):
         print(f"\n{fn.__name__}:")
         fn()
     print()

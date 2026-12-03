@@ -23,6 +23,7 @@ beside it, so the audit is independent of whatever the docking engine reported.
 import argparse
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -280,23 +281,81 @@ def check_chirality(lig_atoms, chirality_json):
     return problems, {"checked": True, "n_centres": total, "n_inverted": len(bad)}
 
 
-def audit(complex_pdb, source_pdb, chirality_json, lig_resname, lig_chain,
-          lig_resseq, verbose=True):
+_TIMESTAMP_SUFFIX = re.compile(r"_\d{8}_\d{6}$")
+
+
+def candidate_names(stem):
     """
-    Run every check and return (problem_count, report_lines).
+    The ligand names a complex filename might be carrying, best guess first.
+
+    Input:  stem -- a complex file's stem, e.g. complex_Ligand_A1_20261202_161106
+    Output: list of candidate ligand names, most literal first
+
+    dock_batch writes three kinds of complex: the live complex_<ligand>.pdb,
+    and archived and per-attempt copies that append _YYYYMMDD_HHMMSS. Only the
+    first form matched the old resolver, so every archived and attempted
+    complex resolved to a library directory that does not exist -- and the
+    tool then skipped its stereochemistry and geometry checks and still
+    reported the complex clean.
+
+    The literal name is tried before the de-timestamped one so a ligand that
+    genuinely ends in a digit run is never mangled; the suffix is only
+    stripped when the full name resolves to nothing.
+    """
+    name = stem[len("complex_"):] if stem.startswith("complex_") else stem
+    names = [name]
+    stripped = _TIMESTAMP_SUFFIX.sub("", name)
+    if stripped != name:
+        names.append(stripped)
+    return names
+
+
+def resolve_reference(root, names, build):
+    """
+    Find the first candidate name for which a reference file exists.
+
+    Input:  root  -- the resolution root (--library or --ligands)
+            names -- candidate ligand names from candidate_names()
+            build -- callable(root, name) -> Path of the reference file
+    Output: (Path, name) when found, else (None, None)
+    """
+    for n in names:
+        cand = build(Path(root), n)
+        if cand.exists():
+            return cand, n
+    return None, None
+
+
+def audit(complex_pdb, source_pdb, chirality_json, lig_resname, lig_chain,
+          lig_resseq, verbose=True, unresolved=(), strict=False):
+    """
+    Run every check and return (problem_count, skipped_count, report_lines).
 
     Input:  complex_pdb    -- the docked complex
             source_pdb     -- the ligand's source PDB (reference geometry)
             chirality_json -- the ligand's prep-time signature, or None
             lig_resname / lig_chain / lig_resseq -- how the ligand is stamped
             verbose        -- include the measured values, not just failures
-    Output: (int, list[str])
+            unresolved     -- (section title, reason) pairs for references the
+                              caller asked to resolve and could not find
+            strict         -- count any check that did not run as a problem
+    Output: (int, int, list[str])
+
+    A check that could not run is never reported as a check that passed. It
+    comes back SKIP and is counted separately, and it is counted as a FAIL
+    when the reference was requested but could not be found, or under
+    --strict. This tool previously printed "not checked" for a missing
+    reference and still summarised the run as "All checks passed", so a
+    complex whose chirality.json could not be located audited clean while the
+    two strongest checks never executed -- which is the failure mode the tool
+    exists to catch, in the tool itself.
     """
-    rep, nprob = [], 0
+    rep, nprob, nskip = [], 0, 0
+    reasons = dict(unresolved)
     lig = read_pdb_atoms(complex_pdb, lig_resname, lig_chain, lig_resseq)
     if not lig:
-        return 1, [f"FAIL  no ligand records ({lig_resname}/{lig_chain}/"
-                   f"{lig_resseq}) in {Path(complex_pdb).name}"]
+        return 1, 0, [f"FAIL  no ligand records ({lig_resname}/{lig_chain}/"
+                      f"{lig_resseq}) in {Path(complex_pdb).name}"]
     lb = bonds_from_geometry(lig)
     rep.append(f"ligand: {len(lig)} atoms "
                f"({sum(1 for a in lig if a['element'] != 'H')} heavy) "
@@ -311,6 +370,24 @@ def audit(complex_pdb, source_pdb, chirality_json, lig_resname, lig_chain,
             rep.append(f"          {p}")
         if len(problems) > 8:
             rep.append(f"          ... and {len(problems) - 8} more")
+
+    def did_not_run(title, default_reason):
+        """
+        Report a check that could not run. Never as a pass.
+
+        A reference the caller tried and failed to resolve is a FAIL: the
+        caller asked for the check, so silently not running it would hide
+        exactly what it was asked to look for. No reference at all is a SKIP,
+        counted and surfaced in the summary, and promoted to FAIL by --strict.
+        """
+        nonlocal nprob, nskip
+        reason = reasons.get(title)
+        if reason is not None or strict:
+            nprob += 1
+            rep.append(f"  FAIL  {title}   {reason or default_reason}")
+        else:
+            nskip += 1
+            rep.append(f"  SKIP  {title}   {default_reason}")
 
     hp, hs = check_hydrogens(lig, lb)
     detail = ""
@@ -327,9 +404,10 @@ def audit(complex_pdb, source_pdb, chirality_json, lig_resname, lig_chain,
     section("hydroxyl / thiol angles", pp, detail)
 
     cp, cs = check_chirality(lig, chirality_json)
-    section("stereochemistry",
-            cp, f"{cs['n_centres']} centres" if cs.get("checked")
-            else "no chirality.json — not checked")
+    if cs.get("checked"):
+        section("stereochemistry", cp, f"{cs['n_centres']} centres")
+    else:
+        did_not_run("stereochemistry", "no chirality.json supplied")
 
     if source_pdb and Path(source_pdb).exists():
         src = read_pdb_atoms(source_pdb)
@@ -340,9 +418,9 @@ def audit(complex_pdb, source_pdb, chirality_json, lig_resname, lig_chain,
                   f"{ss['max_angle_drift_deg']:.3f} deg") if ss else ""
         section("internal geometry vs source", sp, detail)
     else:
-        rep.append("  --    internal geometry vs source   (no source PDB given)")
+        did_not_run("internal geometry vs source", "no source PDB supplied")
 
-    return nprob, rep
+    return nprob, nskip, rep
 
 
 def main():
@@ -361,9 +439,20 @@ examples:
   audit_complex.py data/receptors/Heparanase_v5/results/complexes/*.pdb \\
       --library data/library --ligands data/ligands
 
+  # archived and per-attempt complexes resolve too; --strict refuses to pass
+  # a run in which any check went unexecuted
+  audit_complex.py .../complexes/attempts/*.pdb \\
+      --library data/library --ligands data/ligands --strict
+
+notes:
+  A check that cannot run is reported SKIP, never ok, and the summary says so.
+  If --library or --ligands is given and the reference cannot be found for a
+  complex, that is a FAIL rather than a skip: the check was asked for.
+
 exit status:
-  0  every check passed on every complex
-  1  at least one check failed
+  0  every check that ran passed (the summary says whether any was skipped)
+  1  at least one check failed, including a reference that could not be
+     resolved, or any skipped check under --strict
 """)
     ap.add_argument("complex", nargs="+",
                     help="complex PDB file(s) to audit")
@@ -384,34 +473,64 @@ exit status:
                     help="ligand chain id in the complex (default: A)")
     ap.add_argument("--resseq", default="999",
                     help="ligand residue number in the complex (default: 999)")
+    ap.add_argument("--strict", action="store_true",
+                    help="treat any check that did not run as a failure, "
+                         "including one with no reference supplied")
     ap.add_argument("-q", "--quiet", action="store_true",
                     help="report only failures, omitting measured values")
     args = ap.parse_args()
 
-    total = 0
+    total = skipped = 0
     for cp in args.complex:
-        name = Path(cp).stem
-        if name.startswith("complex_"):
-            name = name[len("complex_"):]
-        src = args.source
-        chi = args.chirality
-        if src is None and args.ligands:
-            cand = Path(args.ligands) / f"{name}.pdb"
-            src = str(cand) if cand.exists() else None
-        if chi is None and args.library:
-            cand = Path(args.library) / name / "chirality.json"
-            chi = str(cand) if cand.exists() else None
+        names = candidate_names(Path(cp).stem)
+        src, chi = args.source, args.chirality
+        unresolved = []
 
-        n, rep = audit(cp, src, chi, args.resname, args.chain, args.resseq,
-                       verbose=not args.quiet)
+        if src is None and args.ligands:
+            found, _ = resolve_reference(args.ligands, names,
+                                         lambda r, n: r / f"{n}.pdb")
+            if found:
+                src = str(found)
+            else:
+                unresolved.append((
+                    "internal geometry vs source",
+                    f"no source PDB under {args.ligands} for "
+                    f"{' or '.join(names)}"))
+
+        if chi is None and args.library:
+            found, _ = resolve_reference(args.library, names,
+                                         lambda r, n: r / n / "chirality.json")
+            if found:
+                chi = str(found)
+            else:
+                unresolved.append((
+                    "stereochemistry",
+                    f"no chirality.json under {args.library} for "
+                    f"{' or '.join(names)}"))
+
+        n, ns, rep = audit(cp, src, chi, args.resname, args.chain, args.resseq,
+                           verbose=not args.quiet, unresolved=unresolved,
+                           strict=args.strict)
         total += n
+        skipped += ns
         print(f"\n=== {Path(cp).name} ===")
         for line in rep:
             print(line)
 
     print()
-    print(f"{'FAILED' if total else 'All checks passed'}"
-          f"{f' — {total} problem(s) across {len(args.complex)} complex(es)' if total else ''}")
+    n_cx = len(args.complex)
+    if total:
+        print(f"FAILED — {total} problem(s) across {n_cx} complex(es)"
+              + (f", and {skipped} check(s) did not run" if skipped else ""))
+    elif skipped:
+        # Never let a skipped check hide behind "All checks passed" -- that
+        # exact wording over a check that never executed is what this tool
+        # was built to stop happening elsewhere.
+        print(f"PASSED WITH GAPS — every check that ran passed, but {skipped} "
+              f"did not run across {n_cx} complex(es). A skipped check is not "
+              f"a pass; supply --library/--ligands, or use --strict to fail.")
+    else:
+        print("All checks passed")
     return 1 if total else 0
 
 

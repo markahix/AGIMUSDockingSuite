@@ -164,6 +164,70 @@ def test_main_restores_the_complex_when_an_earlier_run_wins():
           "a warning is printed if there is no archived complex to restore")
 
 
+def test_provenance_names_the_machine_and_the_image():
+    """
+    host used to be socket.gethostname(), which inside the container is the
+    container ID -- it named no machine, and the shared queue makes "which
+    host, on which image" the question these two fields exist to answer.
+    image read an environment variable the runner never set, so it was
+    always "". Both now come from the runner's environment.
+    """
+    import os
+    with tempfile.TemporaryDirectory() as tmp:
+        d = results_tree(tmp)
+        live = d / "complexes" / "complex_Ligand_A1.pdb"
+        write_complex(live, [(0, 0, 0), (1, 0, 0)])
+
+        keep = {k: os.environ.get(k)
+                for k in ("AUTODOCK_HOST", "AUTODOCK_DOCKING_IMAGE")}
+        try:
+            os.environ["AUTODOCK_HOST"] = "Agimus"
+            os.environ["AUTODOCK_DOCKING_IMAGE"] = "markahix/docking-engine:0.10"
+            rec = db.record_attempt(d, row("-17.320"), None)
+            check(rec["host"] == "Agimus",
+                  f"host is the machine the runner named ({rec['host']})")
+            check(rec["image"] == "markahix/docking-engine:0.10",
+                  f"image is the tag that ran ({rec['image']})")
+
+            # Run directly on a host, outside the runner: gethostname() is
+            # then the right answer, so the fallback must still produce one.
+            del os.environ["AUTODOCK_HOST"]
+            bare = db._attempt_host()
+            check(bool(bare), f"falls back to the real hostname ({bare})")
+
+            # An empty variable is as useless as an unset one.
+            os.environ["AUTODOCK_HOST"] = ""
+            check(db._attempt_host() == bare,
+                  "an empty AUTODOCK_HOST falls back rather than recording ''")
+        finally:
+            for k, v in keep.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+def test_runner_passes_provenance_into_the_container():
+    """
+    The two fields are only as good as the runner that supplies them, and
+    that is a shell script no python test imports. Check the source.
+    """
+    runner = HERE.parent.parent / "systemd" / "job_runner.sh"
+    if not runner.exists():
+        check(False, f"runner script not found at {runner}")
+        return
+    src = runner.read_text()
+    i = src.find("dock_batch.py")
+    check(i > 0, "the runner invokes dock_batch.py")
+    launch = src[max(0, i - 1200):i]
+    check("-e AUTODOCK_HOST=" in launch,
+          "the dock container is given AUTODOCK_HOST")
+    check("-e AUTODOCK_DOCKING_IMAGE=" in launch,
+          "the dock container is given AUTODOCK_DOCKING_IMAGE")
+    check('AUTODOCK_DOCKING_IMAGE="$DOCKING_IMAGE"' in launch,
+          "the image passed in is the tag the runner actually launches")
+
+
 def main():
     print("Attempt log guard")
     for fn in (test_pose_rmsd_measures_displacement,
@@ -173,7 +237,9 @@ def main():
                test_first_attempt_has_no_previous,
                test_archive_returns_none_when_nothing_to_archive,
                test_malformed_line_is_skipped,
-               test_main_restores_the_complex_when_an_earlier_run_wins):
+               test_main_restores_the_complex_when_an_earlier_run_wins,
+               test_provenance_names_the_machine_and_the_image,
+               test_runner_passes_provenance_into_the_container):
         print(f"\n{fn.__name__}:")
         fn()
     print()

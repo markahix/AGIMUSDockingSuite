@@ -47,6 +47,7 @@ import argparse
 import json
 import math
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
@@ -165,11 +166,12 @@ def _parse_atom(line: str):
         x = float(line[30:38]); y = float(line[38:46]); z = float(line[46:54])
     except (ValueError, IndexError):
         return None
+    chain = line[21] if len(line) > 21 else " "
     ad4 = line[76:78].strip() if len(line) > 76 else ""
     elem = _ad4_to_element(ad4, name)
     return {"xyz": np.array([x, y, z]), "ad4": ad4, "elem": elem,
             "name": name, "resname": resname, "resid": resid,
-            "is_h": elem in ("H", "D")}
+            "chain": chain.strip(), "is_h": elem in ("H", "D")}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -187,19 +189,70 @@ def count_clashes(ligand, receptor, scale: float = _CLASH_SCALE):
                AD4 type via the shared _VDW table so the number is directly
                comparable to the pipeline's `validation` column.
     """
+    return _clash_scan(ligand, receptor, scale, collect=False)[0]
+
+
+def clash_pairs(ligand, receptor, scale: float = _CLASH_SCALE):
+    """
+    Every clashing ligand/receptor heavy-atom pair, worst overlap first.
+
+    Input:  ligand, receptor - atom-record lists from read_complex
+            scale            - clash fraction (0.75, the pipeline metric)
+    Output: list of dicts with lig_name, lig_ad4, rec_name, rec_resname,
+            rec_chain, rec_resid, distance, threshold and overlap (angstroms),
+            sorted worst overlap first
+
+    Same scan and the same threshold as count_clashes -- both go through
+    _clash_scan, so the detail can never disagree with the count. A bare count
+    says a pose clashes but not whether it is one hydroxyl brushing a backbone
+    carbonyl or the scaffold driven through a sidechain, and those two want
+    opposite decisions about whether the run is worth repeating.
+    """
+    return _clash_scan(ligand, receptor, scale, collect=True)[1]
+
+
+def _clash_scan(ligand, receptor, scale, collect):
+    """
+    Shared clash scan behind count_clashes and clash_pairs.
+
+    Input:  ligand, receptor - atom-record lists
+            scale            - clash fraction
+            collect          - also build the per-pair detail
+    Output: (count, pairs); pairs is empty unless collect is set
+
+    One implementation deliberately. A separate detailed pass would be free to
+    drift from the counted one, and this codebase has already paid for two
+    functions that were meant to agree and quietly stopped agreeing.
+    """
     lig = [a for a in ligand if not a["is_h"]]
     rec = [a for a in receptor if not a["is_h"]]
     if not lig or not rec:
-        return 0
+        return 0, []
     L = np.array([a["xyz"] for a in lig])
     R = np.array([a["xyz"] for a in rec])
     rl = np.array([_VDW.get(a["ad4"], _VDW.get(a["elem"], 1.70)) for a in lig])
     rr = np.array([_VDW.get(a["ad4"], _VDW.get(a["elem"], 1.70)) for a in rec])
-    n = 0
+    n, pairs = 0, []
     for i in range(len(lig)):
         d = np.sqrt(((R - L[i]) ** 2).sum(axis=1))
-        n += int((d < scale * (rr + rl[i])).sum())
-    return n
+        lim = scale * (rr + rl[i])
+        hit = d < lim
+        n += int(hit.sum())
+        if collect and hit.any():
+            for j in np.nonzero(hit)[0]:
+                pairs.append({
+                    "lig_name":    lig[i]["name"],
+                    "lig_ad4":     lig[i]["ad4"],
+                    "rec_name":    rec[j]["name"],
+                    "rec_resname": rec[j]["resname"],
+                    "rec_chain":   rec[j].get("chain", ""),
+                    "rec_resid":   rec[j]["resid"],
+                    "distance":    float(d[j]),
+                    "threshold":   float(lim[j]),
+                    "overlap":     float(lim[j] - d[j]),
+                })
+    pairs.sort(key=lambda p: -p["overlap"])
+    return n, pairs
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -467,11 +520,16 @@ def burial_engagement(ligand, receptor, radius: float = _BURIAL_RADIUS,
     Input:  ligand, receptor - atom-record lists from read_complex
             radius     - contact-counting radius in angstroms
             percentile - receptor percentile defining "engaged"
-            receptor_cut - a contact count from receptor_burial_cut(); pass it
-                        to skip recomputing the receptor's own distribution
+            receptor_cut - the receptor's own distribution, precomputed so it
+                        is not recounted for every pose. Pass the mapping from
+                        receptor_burial_stats() to get receptor_median too, or
+                        a bare float from receptor_burial_cut(), which leaves
+                        receptor_median None because the median cannot be
+                        recovered from the cut alone.
     Output: dict with engaged_fraction (0-1), ligand_median contacts,
             receptor_cut (the contact count at the chosen percentile), and
-            receptor_median; engaged_fraction is 0.0 when either list is empty
+            receptor_median (None when only a bare cut was supplied);
+            engaged_fraction is 0.0 when either list is empty
 
     For each heavy atom the number of receptor heavy atoms within `radius` is
     counted, then compared against the same statistic computed over the
@@ -545,15 +603,47 @@ def burial_engagement(ligand, receptor, radius: float = _BURIAL_RADIUS,
         rec_counts = counts(R, True)  # an atom is within radius of itself
         cut = float(np.percentile(rec_counts, percentile))
         rec_median = float(np.median(rec_counts))
+    elif isinstance(receptor_cut, Mapping):
+        cut = float(receptor_cut["receptor_cut"])
+        supplied = receptor_cut.get("receptor_median")
+        rec_median = None if supplied is None else float(supplied)
     else:
+        # A bare cut carries no median. Report None rather than nan: the
+        # median was not measured here, which is a different claim from a
+        # measurement that failed.
         cut = float(receptor_cut)
-        rec_median = float("nan")     # not recomputed when the cut is supplied
+        rec_median = None
     return {
         "engaged_fraction": float((lig_counts >= cut).mean()),
         "ligand_median": float(np.median(lig_counts)),
         "receptor_cut": cut,
         "receptor_median": rec_median,
     }
+
+
+def receptor_burial_stats(receptor, radius: float = _BURIAL_RADIUS,
+                          percentile: float = _BURIAL_PERCENTILE):
+    """
+    The receptor's own contact-count distribution, summarised.
+
+    Input:  receptor   - atom-record list
+            radius     - contact-counting radius in angstroms
+            percentile - percentile defining the engaged cut
+    Output: dict with receptor_cut (the contact count at `percentile`) and
+            receptor_median; both 0.0 for an empty receptor
+
+    Both numbers describe the receptor alone, so they are identical for every
+    pose against it. Compute once per receptor model and hand the whole dict
+    to burial_engagement(), which then reports the median instead of dropping
+    it. Counting the receptor against itself is ~59x the work of counting a
+    62-atom ligand against it, so this is what turns a ~1 s call into ~0.02 s.
+    """
+    rec = [a for a in receptor if not a["is_h"]]
+    if not rec:
+        return {"receptor_cut": 0.0, "receptor_median": 0.0}
+    probe = burial_engagement(rec[:1], receptor, radius, percentile)
+    return {"receptor_cut": probe["receptor_cut"],
+            "receptor_median": probe["receptor_median"]}
 
 
 def receptor_burial_cut(receptor, radius: float = _BURIAL_RADIUS,
@@ -566,18 +656,11 @@ def receptor_burial_cut(receptor, radius: float = _BURIAL_RADIUS,
             percentile - percentile to take
     Output: float contact count, or 0.0 for an empty receptor
 
-    Counting the receptor against itself is ~59x the work of counting a
-    62-atom ligand against it, and the answer does not change from pose to
-    pose. Compute it once per receptor model and hand it to
-    burial_engagement(), which turns a ~1 s call into ~0.02 s.
+    Kept for callers that want only the cut. Prefer receptor_burial_stats(),
+    whose mapping also carries the median, so burial_engagement() can report
+    it instead of returning None for it.
     """
-    import numpy as np
-
-    rec = [a for a in receptor if not a["is_h"]]
-    if not rec:
-        return 0.0
-    probe = burial_engagement(rec[:1], receptor, radius, percentile)
-    return probe["receptor_cut"]
+    return receptor_burial_stats(receptor, radius, percentile)["receptor_cut"]
 
 
 def validate(ligand, receptor, clash_scale: float = _CLASH_SCALE,
@@ -586,7 +669,7 @@ def validate(ligand, receptor, clash_scale: float = _CLASH_SCALE,
              min_engaged: float | None = None,
              burial_radius: float = _BURIAL_RADIUS,
              burial_percentile: float = _BURIAL_PERCENTILE,
-             receptor_cut: float | None = None):
+             receptor_cut=None):
     """
     Full physical-validity verdict for a ligand pose against a receptor.
 
@@ -598,6 +681,10 @@ def validate(ligand, receptor, clash_scale: float = _CLASH_SCALE,
                         have at least this fraction of heavy atoms as enclosed
                         as the receptor's own interior
             burial_radius, burial_percentile - burial measurement parameters
+            receptor_cut - the receptor's precomputed burial distribution,
+                        as receptor_burial_stats() returns it, so a repeated
+                        call over the same receptor does not recount it; None
+                        measures the receptor afresh on every call
     Output: dict with keys clashes, clash_ok, piercings, pierce_ok,
             core_fraction, core_ok, burial (the burial_engagement dict),
             engaged_fraction, engaged_ok, valid
